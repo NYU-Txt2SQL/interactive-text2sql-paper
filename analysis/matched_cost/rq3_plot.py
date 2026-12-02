@@ -1,4 +1,4 @@
-"""Plot the observed RQ3 dev runs with uv run --with matplotlib python analysis/success_cost/rq3_plot.py."""
+"""Plot the observed RQ3 dev runs with uv run --with matplotlib python analysis/matched_cost/rq3_plot.py."""
 
 import argparse
 import csv

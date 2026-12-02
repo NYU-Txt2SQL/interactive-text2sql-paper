@@ -1,6 +1,6 @@
 """Reproduce the RQ3 development comparisons from saved ledgers and simulator labels.
 
-Run from the repository root with python -m analysis.success_cost.rq3 --runs DIR
+Run from the repository root with python -m analysis.matched_cost.rq3 --runs DIR
 --out outputs/rq3_dev. DIR has <set>/<system>/patience{0,6,14}/, holding results.jsonl
 and the original *user_encoder_raw_turn_*.jsonl files. The reduced per_task.csv can
 be analyzed again with --per-task FILE in place of --runs. --full-summary FILE adds

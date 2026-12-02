@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simulator Check</title>
+<style>
+  :root { --bg:#fff; --fg:#1a1a1a; --muted:#5c5c5c; --line:#c9c9c9; --card:#f5f5f5; --pick:#0b5cad; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161616; --fg:#eee; --muted:#aaa; --line:#444; --card:#222; --pick:#6db3f2; }
+  }
+  body { margin:0 auto; max-width:820px; padding:16px; background:var(--bg); color:var(--fg);
+         font:16px/1.5 system-ui, sans-serif; }
+  header { display:flex; justify-content:space-between; gap:12px; color:var(--muted); }
+  h2 { font-size:14px; margin:20px 0 4px; color:var(--muted); font-weight:600; }
+  .quote { background:var(--card); border-radius:6px; padding:10px 12px; white-space:pre-wrap; }
+  .ask { font-size:18px; }
+  button.option { display:block; width:100%; text-align:left; margin:6px 0; padding:10px 12px;
+    background:none; color:inherit; font:inherit; border:1px solid var(--line); border-radius:6px;
+    cursor:pointer; }
+  button.option:hover { border-color:var(--pick); }
+  button.option.picked { border:3px solid var(--pick); padding:8px 10px; font-weight:600; }
+  code { display:block; color:var(--muted); font-size:13px; font-weight:400; white-space:pre-wrap;
+    word-break:break-word; margin-top:2px; }
+  nav { display:flex; justify-content:space-between; margin:16px 0; }
+  nav button { padding:6px 14px; font:inherit; }
+  details { margin-top:14px; color:var(--muted); }
+  pre { white-space:pre-wrap; word-break:break-word; font-size:13px; }
+</style>
+</head>
+<body>
+<header><span id="task"></span><span id="progress"></span></header>
+<details id="guide" open>
+  <summary>What you are deciding</summary>
+  <p>Before the simulated user replies, a model decides what the agent's question is about, and that decides the reply. Choose what a careful reader would choose. You do not need to write or fully follow the SQL.</p>
+  <ul>
+    <li>Pick a listed term if answering the question would settle that term.</li>
+    <li>Pick "not on the list, but real" if the task needs the answer and no term covers it.</li>
+    <li>Pick "not needed" if the task can be done without the answer. The agent then gets a refusal.</li>
+    <li>Pick "I cannot tell" if you would have to guess.</li>
+    <li>Select more than one when the question asks two things, or two listed terms name the same thing. Click again to unselect.</li>
+  </ul>
+</details>
+<main id="main"></main>
+<nav><button id="back">Back (left arrow)</button><button id="next">Next (right arrow)</button></nav>
+<script>
+const FIXED = [
+  ["unlabeled", "Not on the list, but a real ambiguity the task needs settled"],
+  ["unanswerable", "Not on the list and not needed for the task"],
+  ["cannot_tell", "I cannot tell"],
+];
+let items = [], labels = {}, at = 0;
+
+function options(item) {
+  const terms = item.terms.map(t => ({action: "labeled", term: t.term, title: t.term, code: t.sql_snippet}));
+  return terms.concat(FIXED.map(([action, title]) => ({action, term: "", title, code: ""})));
+}
+function answers(item) {
+  const label = labels[item.id];
+  if (!label) return [];
+  return label.answers || [{action: label.action, term: label.term || ""}];
+}
+function same(a, b) { return a.action === b.action && (a.term || "") === (b.term || ""); }
+function isPicked(item, option) { return answers(item).some(a => same(a, option)); }
+async function pick(item, option) {
+  let chosen = answers(item);
+  if (isPicked(item, option)) chosen = chosen.filter(a => !same(a, option));
+  else if (option.action === "cannot_tell") chosen = [option];
+  else chosen = chosen.filter(a => a.action !== "cannot_tell").concat([option]);
+  chosen = chosen.map(a => ({action: a.action, term: a.term || ""}));
+  if (chosen.length) labels[item.id] = {answers: chosen}; else delete labels[item.id];
+  await fetch("/label", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({id: item.id, answers: chosen})});
+  draw();
+}
+function add(parent, tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (cls) node.className = cls;
+  parent.appendChild(node);
+  return node;
+}
+function draw() {
+  const item = items[at], main = document.getElementById("main");
+  const done = items.filter(i => labels[i.id]).length;
+  document.getElementById("task").textContent = item.instance_id;
+  document.getElementById("progress").textContent = `Item ${at + 1} of ${items.length}, ${done} labeled`;
+  main.replaceChildren();
+  add(main, "h2", "The user's request");
+  add(main, "div", item.user_query, "quote");
+  add(main, "h2", "The agent asks");
+  add(main, "div", item.question, "quote ask");
+  add(main, "h2", "What is this question about? Select every answer you would accept, then press Next.");
+  options(item).forEach((option, index) => {
+    const button = add(main, "button", `${index + 1}. ${option.title}`, "option");
+    if (isPicked(item, option)) { button.classList.add("picked"); button.append(" (selected)"); }
+    if (option.code) add(button, "code", option.code);
+    button.onclick = () => pick(item, option);
+  });
+  const more = add(main, "details");
+  add(more, "summary", "Reference SQL");
+  add(more, "pre", item.segments);
+}
+function move(step) { at = Math.max(0, Math.min(items.length - 1, at + step)); draw(); }
+document.getElementById("back").onclick = () => move(-1);
+document.getElementById("next").onclick = () => move(1);
+document.addEventListener("keydown", event => {
+  if (event.key === "ArrowLeft") move(-1);
+  if (event.key === "ArrowRight") move(1);
+  const choice = options(items[at])[Number(event.key) - 1];
+  if (choice) pick(items[at], choice);
+});
+fetch("/data").then(r => r.json()).then(data => {
+  items = data.items; labels = data.labels;
+  const first = items.findIndex(i => !labels[i.id]);
+  at = first < 0 ? 0 : first;
+  draw();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+## Working habits (follow on every task)
+
+1. Find the gaps first. Before writing the final SQL, list every term in the user's question that the SQL depends on but that is not literally a table name, column name or stored value: business terms, metrics, thresholds, categories, rankings, date ranges, formulas and vague words such as "top", "recent", "high" or "active".
+2. Look up what the database can answer. For each such term, check the schema, the column meanings and the knowledge definitions (get_all_external_knowledge_names, get_knowledge_definition, get_column_meaning). If one of them defines the term, use that definition and do not ask the user about it.
+3. Ask the user about what nothing defines. If a term the SQL depends on is still undefined after looking, ask the user with ask() before you submit. Name the term and ask for its exact meaning in one short question, for example: ask("What counts as a 'high-value' customer: which column and which threshold?"). Do not guess the meaning of an undefined term, even if one interpretation seems likely.
+4. Do not ask when you do not need to. Never ask the user about table names, column names, joins or value formats, because the tools answer those more cheaply. If every term is already defined or plain, do not ask at all.
+5. Quote SQL plainly. Write string literals in single quotes, exactly as SQLite reads them, and use double quotes only around identifiers. Never use backslash escapes or shell-style quote sequences such as '"'"' or '\'' inside execute() or submit().
+6. Check before you submit. Run the final query with execute() when your budget allows, check that the result answers the question, then submit the same SQL.

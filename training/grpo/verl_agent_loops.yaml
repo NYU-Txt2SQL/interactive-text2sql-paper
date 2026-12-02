@@ -1,0 +1,27 @@
+# Agent loops verl loads through actor_rollout_ref.rollout.agent.agent_loop_config_path.
+- name: mini_interact
+  _target_: interactive_text2sql.rl.agent_loop.MiniInteractAgentLoop
+  # The function that answers ask(). This one reads the toy task's scripted facts.
+  simulator: interactive_text2sql.rl.toy.answer
+  # Limits of the smoke run. Evaluation allows 4096 reply tokens and 60 turns.
+  reply_tokens: 512
+  max_turns: 8
+
+# Real tasks use the evaluation limits. Each turn is one sample, so verl.sbatch sets
+# data.max_response_length to reply_tokens and data.max_prompt_length to the context minus one reply.
+# The team trains and evaluates in the compact layout with Luna as the user (decided Nov 14).
+- name: mini_interact_benchmark
+  _target_: interactive_text2sql.rl.agent_loop.MiniInteractAgentLoop
+  simulator: interactive_text2sql.rl.simulator.LanguageModelUser
+  reply_tokens: 4096
+  max_turns: 60
+  context_mode: compact
+
+# BIRD training tasks hold each hint as a hidden fact, which the template user returns when the
+# question names its term. It makes no API call, so a step cannot fail or wait on a provider.
+- name: mini_interact_template
+  _target_: interactive_text2sql.rl.agent_loop.MiniInteractAgentLoop
+  simulator: interactive_text2sql.template_simulator.answer
+  reply_tokens: 4096
+  max_turns: 60
+  context_mode: compact

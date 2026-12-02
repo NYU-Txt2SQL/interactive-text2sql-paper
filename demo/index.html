@@ -1,0 +1,190 @@
+<title>Hometown Replay</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400..700&family=Inter:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: a stage rail on the left, the task and the replayed trajectory on the right, sized for a 1080p screen recording */
+:root {
+  --ink: #172033; --body: #3E4658; --paper: #F6F5F1; --panel: #FBFBF8; --line: #D5DAE3; --mist: #ECEFF4;
+  --blue: #1F4E9C; --blue-soft: #E3EAF6; --orange: #B85C1A; --orange-soft: #F6E4D4;
+  --pass: #2E6B47; --pass-soft: #DCEEE3; --fail: #9C2F2F; --fail-soft: #F5DEDC;
+  --display: 'Space Grotesk', Arial, sans-serif; --text: 'Inter', Arial, sans-serif; --mono: 'JetBrains Mono', 'Courier New', monospace;
+  color-scheme: light;
+}
+html, body { height: 100%; }
+body { background: var(--paper); color: var(--body); font-family: var(--text); font-size: 16px; }
+.app { display: grid; grid-template-columns: 300px minmax(0, 1fr); gap: 28px; height: 100%; box-sizing: border-box;
+  padding-block: 28px; padding-left: max(28px, env(safe-area-inset-left, 0px)); padding-right: max(28px, env(safe-area-inset-right, 0px)); }
+.rail { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow-y: auto; }
+.rail h1 { font-family: var(--display); font-size: 15px; letter-spacing: 2px; text-transform: uppercase; color: var(--blue); margin: 0 0 8px; }
+.stage { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 10px; text-align: left; width: 100%;
+  border: 2px solid var(--line); background: var(--panel); border-radius: 12px; padding: 12px 14px; cursor: pointer; font: inherit; color: inherit; }
+.stage:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+.stage.on { border-color: var(--ink); background: var(--ink); color: #F6F5F1; }
+.stage .name { font-family: var(--display); font-weight: 700; font-size: 20px; }
+.stage .about { grid-column: 1 / -1; font-size: 13px; opacity: .8; }
+.chip { font-size: 12px; font-weight: 600; letter-spacing: 1px; padding: 3px 9px; border-radius: 999px; }
+.chip.pass { background: var(--pass-soft); color: var(--pass); }
+.chip.fail { background: var(--fail-soft); color: var(--fail); }
+.main { display: flex; flex-direction: column; gap: 18px; min-width: 0; min-height: 0; }
+.task { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 18px; }
+.card { background: var(--panel); border: 2px solid var(--line); border-radius: 14px; padding: 18px 22px; }
+.label { font-size: 12px; font-weight: 600; letter-spacing: 2px; text-transform: uppercase; color: var(--body); margin: 0 0 6px; }
+.question { font-family: var(--display); font-size: 34px; font-weight: 600; color: var(--ink); margin: 0; text-wrap: balance; }
+.hidden-fact { border-color: var(--orange); background: var(--orange-soft); }
+.hidden-fact p.fact { font-size: 22px; color: var(--ink); margin: 0; font-weight: 600; }
+.summary { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.summary h2 { font-family: var(--display); font-size: 30px; color: var(--ink); margin: 0; }
+.summary .meta { font-size: 17px; }
+.controls { margin-left: auto; display: flex; gap: 8px; }
+.controls button { font: 600 15px var(--text); border: 2px solid var(--ink); background: var(--panel); color: var(--ink); border-radius: 10px; padding: 8px 14px; cursor: pointer; }
+.controls button.primary { background: var(--ink); color: #F6F5F1; }
+.controls button:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+.steps { display: flex; flex-direction: column; gap: 10px; overflow-y: auto; min-height: 0; padding-right: 6px; }
+.step { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 14px; align-items: start; transition: opacity .35s ease, transform .35s ease; }
+.step.wait { opacity: 0; transform: translateY(10px); }
+.tag { font-size: 13px; font-weight: 600; letter-spacing: 1px; text-transform: uppercase; padding: 6px 10px; border-radius: 8px; text-align: center; }
+.tag.lookup { background: var(--mist); color: var(--body); }
+.tag.execute { background: var(--blue-soft); color: var(--blue); }
+.tag.ask { background: var(--orange); color: #FFF8F2; }
+.tag.submit { background: var(--ink); color: #F6F5F1; }
+.bubble { background: var(--panel); border: 2px solid var(--line); border-radius: 12px; padding: 10px 14px; min-width: 0; }
+.step.ask .bubble { border-color: var(--orange); }
+.action { font-family: var(--mono); font-size: 15px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.reply { font-size: 15px; margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--body); }
+.step.ask .reply { font-size: 18px; font-weight: 600; color: var(--orange); }
+.reply.pass { color: var(--pass); font-weight: 600; }
+.reply.fail { color: var(--fail); font-weight: 600; }
+.footnote { font-size: 13px; color: var(--body); }
+@media (max-width: 800px) {
+  .app { grid-template-columns: 1fr; height: auto; }
+  .task { grid-template-columns: 1fr; }
+  .rail { flex-direction: row; flex-wrap: wrap; }
+  .stage { width: auto; }
+  .step { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) { .step { transition: none; } }
+</style>
+
+<div class="app">
+  <nav class="rail" aria-label="Systems">
+    <h1>Systems in order</h1>
+    <div id="stages"></div>
+  </nav>
+  <main class="main">
+    <div class="task">
+      <div class="card"><p class="label" id="taskLabel">Question</p><p class="question" id="question">Loading the logged runs</p></div>
+      <div class="card hidden-fact"><p class="label">Hidden fact, known only to the simulated user</p><p class="fact" id="hidden"></p></div>
+    </div>
+    <div class="summary">
+      <h2 id="stageName"></h2><span id="stageChip"></span><span class="meta" id="stageMeta"></span>
+      <div class="controls">
+        <button type="button" id="prev">Previous</button>
+        <button type="button" id="play" class="primary">Replay</button>
+        <button type="button" id="next">Next</button>
+      </div>
+    </div>
+    <div class="steps" id="steps" aria-live="polite"></div>
+    <p class="footnote" id="foot"></p>
+  </main>
+</div>
+
+<script>
+const OWNER = { lookup: "Environment", execute: "Run SQL", ask: "Ask user", submit: "Submit" };
+let data = null, current = 0, timers = [];
+
+function chip(passed) {
+  const c = document.createElement("span");
+  c.className = "chip " + (passed ? "pass" : "fail");
+  c.textContent = passed ? "PASSED" : "FAILED";
+  return c;
+}
+
+function renderRail() {
+  const box = document.getElementById("stages");
+  box.innerHTML = "";
+  data.runs.forEach((run, i) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "stage" + (i === current ? " on" : "");
+    b.id = "stage-" + i;
+    const n = document.createElement("span"); n.className = "name"; n.textContent = run.system;
+    const a = document.createElement("span"); a.className = "about"; a.textContent = run.about;
+    b.append(n, chip(run.passed), a);
+    b.addEventListener("click", () => show(i, true));
+    box.append(b);
+  });
+}
+
+function stepNode(step) {
+  const row = document.createElement("div");
+  row.className = "step wait " + step.kind;
+  const tag = document.createElement("span");
+  tag.className = "tag " + step.kind;
+  tag.textContent = OWNER[step.kind];
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  const act = document.createElement("p");
+  act.className = "action";
+  act.textContent = step.action;
+  const rep = document.createElement("p");
+  rep.className = "reply";
+  if (step.kind === "submit") {
+    const ok = step.reply.startsWith("Phase 1 SQL Correct");
+    rep.classList.add(ok ? "pass" : "fail");
+    rep.textContent = ok ? "Correct" : "Wrong result";
+  } else {
+    rep.textContent = (step.kind === "ask" ? "User: " : "") + step.reply;
+  }
+  bubble.append(act, rep);
+  row.append(tag, bubble);
+  return row;
+}
+
+function show(i, animate) {
+  timers.forEach(clearTimeout); timers = [];
+  current = (i + data.runs.length) % data.runs.length;
+  const run = data.runs[current];
+  renderRail();
+  document.getElementById("stageName").textContent = run.system + ", " + run.about.toLowerCase();
+  const chipBox = document.getElementById("stageChip");
+  chipBox.innerHTML = ""; chipBox.append(chip(run.passed));
+  const asked = run.steps.some(s => s.kind === "ask");
+  document.getElementById("stageMeta").textContent = run.cost === null
+    ? "Single shot, no tools and no questions"
+    : (asked ? "Asked the user" : "Never asked") + " · spent " + run.cost + " of " + run.budget;
+  const steps = document.getElementById("steps");
+  steps.innerHTML = "";
+  const nodes = run.steps.map(stepNode);
+  nodes.forEach(n => steps.append(n));
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  nodes.forEach((n, k) => {
+    if (!animate || reduce) { n.classList.remove("wait"); return; }
+    timers.push(setTimeout(() => { n.classList.remove("wait"); n.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, 250 + k * 900));
+  });
+}
+
+async function start() {
+  try {
+    const res = await fetch("bird_dev_1364.json");
+    if (!res.ok) throw new Error("Replay file unavailable");
+    data = await res.json();
+  } catch (e) {
+    document.getElementById("question").textContent = "The replay file is missing or unreadable. See the replay setup in the repository README.";
+    return;
+  }
+  document.getElementById("taskLabel").textContent = "Question · " + data.task + " · " + data.database + " · patience " + data.patience;
+  document.getElementById("question").textContent = data.question;
+  document.getElementById("hidden").textContent = data.hidden.join("; ");
+  document.getElementById("foot").textContent = "Replayed from the logged evaluation runs at temperature 0. Lookup and query replies are shortened, and the reference answer is not shown.";
+  show(0, false);
+  document.getElementById("prev").addEventListener("click", () => show(current - 1, true));
+  document.getElementById("next").addEventListener("click", () => show(current + 1, true));
+  document.getElementById("play").addEventListener("click", () => show(current, true));
+  document.addEventListener("keydown", e => {
+    if (e.key === "ArrowRight") show(current + 1, true);
+    if (e.key === "ArrowLeft") show(current - 1, true);
+    if (e.key === " ") { e.preventDefault(); show(current, true); }
+  });
+}
+start();
+</script>

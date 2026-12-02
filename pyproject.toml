@@ -1,0 +1,64 @@
+[project]
+name = "interactive-text2sql"
+version = "1.0.0"
+license = "MIT"
+description = "Harness, training code and analyses for From Better SQL to Better Questions"
+# Matches the BIRD-Interact reference code
+requires-python = "==3.10.*"
+dependencies = [
+    "anthropic==0.39.0",
+    "docker==7.1.0",
+    "google-cloud-aiplatform==1.71.1",
+    "google-generativeai==0.8.4",
+    "gymnasium==1.1.1",
+    "jsonlines==4.0.0",
+    "numpy==1.26.1",
+    "openai==1.55.3",
+    "pandas==2.1.0",
+    "psycopg2-binary==2.9.9",
+    "rich==13.9.4",
+    "scipy>=1.11.0,<2",
+    "sqlglot==26.16.4",
+    "tiktoken>=0.8.0",
+    "tqdm==4.67.1",
+]
+
+[project.scripts]
+check = "interactive_text2sql.commands:check"
+fix = "interactive_text2sql.commands:fix"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pyyaml>=6",
+    "ruff>=0.17.2",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = "harness"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+# The imported BIRD-Interact baseline stays close to upstream
+exclude = ["harness/interactive_text2sql/mini_interact"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["interactive_text2sql"]
+
+[tool.ruff.lint.per-file-ignores]
+# Analysis and training scripts keep the code they ran with, so long lines stay unsplit
+"analysis/**" = ["E501"]
+"training/**" = ["E501"]
+"data_builds/**" = ["E501"]
+"demo/**" = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

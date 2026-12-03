@@ -14,7 +14,7 @@ The repository holds the corrected BIRD-Interact harness every system ran on, th
 | `training/grpo` | GRPO task selection, the verl job and agent loop configuration, and the reward-signal analysis. | Section 4.2, Appendix G |
 | `training/kto` | Forked S3 episodes, the resampled questions, the answered-question and counterfactual labels, and the KTO trainer and job. | Section 4.3, Appendix L |
 | `analysis` | Failure causes and question classes, ambiguity labels and tables, asking counts, escaped quotes, matched-cost comparison, main tables, test actions and audit, recipe comparison and figures. | Sections 5 and 6 |
-| `demo` | The replay page used in the recorded demo and the script that extracts one task's logged runs for it, without the reference answer. | |
+| `demo` | The replay page used in the recorded demo, the script that extracts one task's logged runs for it without the reference answer, and `hometown_decision_replay.html`, a single-file copy that opens without a server. | |
 | `tests` | Tests for the harness and the training and analysis code. | |
 | `ENVIRONMENT_FREEZE.md` | The simulator settings, server build, model and adapter hashes and task-file digests every final run was checked against. | Appendix I |
 | `tools` | The data leak check that `uv run check` runs. | |
@@ -58,6 +58,8 @@ uv run python -m http.server 8000 --bind 127.0.0.1 --directory demo
 ```
 
 Open [the local replay](http://127.0.0.1:8000/) after starting the server. The generated JSON is ignored by Git.
+
+[`demo/hometown_decision_replay.html`](demo/hometown_decision_replay.html) is the same replay with the data embedded and the report's title and authors, so it opens directly from disk. `uv run python demo/build_standalone.py` rebuilds it from `demo/index.html` and the extracted JSON, and `--logo` embeds a white logo PNG in the header.
 
 ## License
 

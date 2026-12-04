@@ -1,6 +1,6 @@
 # From Better SQL to Better Questions
 
-Code for the paper *From Better SQL to Better Questions: Fine-Tuning and Reinforcement Learning for a 9B Interactive Text-to-SQL Agent* (Wardak, Abrol and Feng, New York University, 2026).
+Code for the paper *From Better SQL to Better Questions: Fine-Tuning and Reinforcement Learning for a 9B Interactive Text-to-SQL Agent* (Wardak, Abrol and Feng, New York University, 2026). The paper and its LaTeX source are in [`paper/`](paper/paper.pdf).
 
 The repository holds the corrected BIRD-Interact harness every system ran on, the builder for the BIRD-Interactive task sets, the code that trained S3, S3.1, S4 and the KTO adapters, and the analyses behind each table and figure. Run outputs are not included, because each run record embeds the benchmark's reference SQL and test cases, which the BIRD-Interact license does not allow us to redistribute.
 
@@ -12,12 +12,13 @@ The repository holds the corrected BIRD-Interact harness every system ran on, th
 | `data_builds` | Task-file and database digests, the mini-interact split search, and the visible-formula-hint check. The BIRD-Interactive generator itself is `harness/interactive_text2sql/bird_tasks.py` and `bird_layout.py`. | Section 3.2, Appendix C |
 | `training/sft` | Teacher choice, judged selection of teacher turns, the S3 and S3.1 training sets, the LoRA trainer and the GGUF export. | Section 4.1, Appendix F |
 | `training/grpo` | GRPO task selection, the verl job and agent loop configuration, and the reward-signal analysis. | Section 4.2, Appendix G |
-| `training/kto` | Forked S3 episodes, the resampled questions, the answered-question and counterfactual labels, and the KTO trainer and job. | Section 4.3, Appendix L |
+| `training/kto` | Forked S3 episodes, the resampled questions, the forked-episode rows that KTO′'s training set draws on, the counterfactual labels for KTO-C0 and KTO-C1, and the KTO trainer and job. | Section 4.3, Appendix L |
 | `analysis` | Failure causes and question classes, ambiguity labels and tables, asking counts, escaped quotes, matched-cost comparison, main tables, test actions and audit, recipe comparison and figures. | Sections 5 and 6 |
 | `demo` | The replay page used in the recorded demo, the script that extracts one task's logged runs for it without the reference answer, and `hometown_decision_replay.html`, a single-file copy that opens without a server. | |
 | `tests` | Tests for the harness and the training and analysis code. | |
 | `ENVIRONMENT_FREEZE.md` | The simulator settings, server build, model and adapter hashes and task-file digests every final run was checked against. | Appendix I |
 | `tools` | The data leak check that `uv run check` runs. | |
+| `paper` | The paper as a PDF and its LaTeX source, which compiles with XeLaTeX (run it twice so cross-references resolve). | |
 
 Each script's docstring gives the command that runs it. Analysis scripts take run folders as arguments; those folders come from the commands in the next section.
 

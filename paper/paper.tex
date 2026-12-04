@@ -1,0 +1,882 @@
+\documentclass{article}
+\usepackage[preprint]{neurips_2026}
+\makeatletter
+\renewcommand{\@noticestring}{Final project report, Generative AI, New York University, Fall 2026.}
+\makeatother
+\usepackage{fontspec}
+\setmainfont{TeX Gyre Termes}
+\IfFontExistsTF{Liberation Mono}{\setmonofont{Liberation Mono}[Scale=0.84]}{\setmonofont{DejaVu Sans Mono}[Scale=0.8]}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx,booktabs,array,longtable,enumitem,microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\usepackage{xurl}
+\newcommand{\pending}[1]{\textcolor{red}{[#1]}}
+\newcommand{\chg}[1]{#1}
+\setlist{nosep,leftmargin=1.4em,itemsep=2pt}
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small From Better SQL to Better Questions}
+\fancyhead[R]{\small Wardak, Abrol and Feng}
+\fancyfoot[C]{\thepage}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+\title{From Better SQL to Better Questions: Fine-Tuning and Reinforcement Learning for a 9B Interactive Text-to-SQL Agent}
+\author{Adam Wardak \qquad Shanu Abrol \qquad Sijie Feng\\
+New York University\\
+\texttt{\{aww6747, sa9944, sf4416\}@nyu.edu}}
+\begin{document}
+\setlength{\headwidth}{\textwidth}
+\maketitle
+\vspace{-0.3in}
+
+\begin{abstract}
+Interactive text-to-SQL agents can ask the user before they answer, but small open models rarely ask when a fact is missing. We study Qwen3.5-9B as an agent on mini-interact, the SQLite release of BIRD-Interact, and on two interactive sets we built from BIRD (5,993 training and 1,532 development tasks). When a task has a withheld fact, the simulated user can clarify it. The interactive systems share the base model, tools, simulated user and budget rules. We corrected 29 harness and scoring behaviors that affected or could affect scores. Given every hidden fact, the single-shot 9B passes 28 of 80 mini-interact development tasks against 2 without them, yet the prompted agent asks about only a quarter of the annotated ambiguities. Supervised fine-tuning on 576 teacher turns raises the pass rate on all 1,532 BIRD development tasks from 43.5–49.7\% to 56.8–62.4\% across three budgets, a paired gain of 12.4 to 13.3 points driven by more accurate SQL. Corrective fine-tuning taught the agent to ask immediately after a failed definition lookup. GRPO and KTO increased asking even on controls where nothing was hidden. We compared KTO trained on weighted questions with two variants that label questions and submissions by comparing forked episodes. None produced a pass-rate gain on BIRD development over the fine-tuned agent that survives correction for multiple comparisons, and on the 220-task mini-interact test split no trained system differs detectably from the prompted agent.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+Questions that people ask of a database are often underspecified. A request for “the risky routes” or “the average rating” may depend on a business definition that appears nowhere in the schema, and a correct query requires knowing it. Interactive text-to-SQL treats the model as an agent that can inspect the schema, read column descriptions and a knowledge base, run exploratory queries, and ask the user a clarifying question before it submits an answer \citep{huo2025}. Each action costs part of a limited budget, so a good agent must decide what it does not know, whether it can look the missing fact up, and when a question is worth its price.
+
+BIRD-Interact \citep{huo2025} made this setting measurable, and its results show that strong proprietary models complete only a small share of tasks. Less is known about small open-weight models, whose weights can be changed by training. We want companies to be able to run a lightweight agent on their own hardware and trust it with sensitive data. A model that fits on one GPU can run where the data are stored. We ask whether training can teach such a model a better interaction policy than prompting alone, with every other part of the setup held fixed. We test whether missing facts are the main cause of failure (H1), whether prompted agents ask about too few of those facts (H2), and whether training on outcomes teaches the agent what to ask and when to stop (H3).
+
+Our contributions are as follows.
+\begin{enumerate}
+\item A corrected and instrumented harness. We found and fixed 29 behaviors of the released runner and grader that changed or could change scores, each measured against logged runs (Section~\ref{sec:harness}, Appendix A).
+\item Two interactive sets built from BIRD \citep{li2023}, BIRD-Train-Interactive (5,993 tasks) and BIRD-Dev-Interactive (1,532 tasks), in which the simulated user holds one named hint on tasks that hide a fact (Section~\ref{sec:data}).
+\item A controlled comparison of single-shot, prompted, fine-tuned, RL-trained and KTO-trained systems with paired tests on the same tasks and a locked test split. Fine-tuning on 576 teacher turns gains 12.4 to 13.3 points on all 1,532 BIRD development tasks (Section~\ref{sec:sft}).
+\item An analysis of when asking helped. Corrective fine-tuning taught the agent to ask at a particular cue, while GRPO and KTO also increased asking on controls. In the forked episodes, a question rescued 89 of the 1,302 tasks on which we made the agent ask (Sections~\ref{sec:asking} and~\ref{sec:failure}).
+\end{enumerate}
+
+\section{Related Work}
+\label{sec:related}
+Text-to-SQL benchmarks moved from cross-domain parsing on clean schemas \citep{yu2018} to large databases with dirty values and external knowledge \citep{li2023}. BIRD-Interact \citep{huo2025} turns BIRD-style tasks into multi-turn interactions with a two-stage simulated user that first classifies a clarifying question against annotated ambiguities and then answers it without revealing SQL. Our harness derives from the authors’ mini-interact release, a SQLite version with 300 tasks over 26 databases, and follows its agentic setting, where the model chooses among actions under a budget.
+
+MARS-SQL \citep{yang2026a} trains a ReAct-style SQL agent with multi-turn reinforcement learning in a live database, DualSQL \citep{chen2026} trains schema-linking and generation agents on a shared backbone, and BIRD-RL \citep{qu2026} trains 7B and 14B agents for SQL debugging. HarnessSQL \citep{yang2026b} is closest to our setup. It collects teacher trajectories in the target harness for SFT and then applies RL with an execution reward, and its 8B and 14B models score 9.0\% and 11.3\% on BIRD-Interact Mini. We study whether such training also improves the decision to ask. Outside SQL, AskBench \citep{zhao2026} uses rubric-guided reinforcement learning to train when and what to ask. We use ReAct agents \citep{yao2023}, LoRA \citep{hu2022}, GRPO \citep{shao2024} in verl \citep{sheng2025}, KTO \citep{ethayarajh2024}, exact McNemar tests \citep{mcnemar1947} and bootstrap intervals \citep{efron1979}.
+
+\section{Task and System Design}
+\label{sec:design}
+\subsection{Task, actions and budget}
+\label{sec:task}
+Each task gives a user question over one SQLite database, its schema, column meanings and a knowledge base from which the facts the task depends on have been removed. The simulated user holds those facts and reveals one when asked about it. A task passes if the submitted SQL passes all of its test cases. The agent addresses one of two objects (Figure~\ref{fig:v1}). The environment answers schema and knowledge lookups and runs \texttt{execute()} queries, and the user answers \texttt{ask()} and grades \texttt{submit()}. A question costs 2, a submission 3, a query 1 and a lookup 0.5 or 1 (Table~\ref{tab:v2}). A task’s budget is $B = 3 + 3 + 2m + p$, where $m$ is the number of annotated ambiguities and $p$ the user’s patience, 0, 6 or 14 in our runs. A task may submit at most twice. The training reward is $R = \mathbf{1}[\text{pass}] - 0.25 \cdot C / B$, where $C$ is the cost spent.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\textwidth]{fig1_loop.pdf}
+\caption{The interaction loop. Each action is paid from the task’s budget. Lookups never return a hidden fact; only the simulated user can reveal it.}
+\label{fig:v1}
+\end{figure}
+
+\subsection{Data}
+\label{sec:data}
+We split mini-interact’s 300 tasks by database, because tasks on one database share its schema and knowledge base. Development holds 80 tasks on eight databases and test holds 220 tasks on the other 18, locked behind an environment variable that only the final runs set (Table~\ref{tab:v1}). mini-interact is too small to train on, so we turn BIRD’s questions into interactive tasks with one generator. Each BIRD hint (“X refers to Y”) becomes a knowledge-base entry, and for each task the generator hides one hint whose term the question names, picked by a hash of the task number, and deletes every entry that restates it. Controls hide nothing. BIRD-Train-Interactive uses BIRD’s filtered training questions (5,993 tasks over 67 databases), and BIRD-Dev-Interactive its cleaned development release (1,532 tasks over 11 databases, 38.3\% of them controls), with a fixed sample of 100 development tasks. In that sample, 70 hide a fact and 30 hide nothing. Of those 30, 22 are controls and 8 have questions that name no hint. BIRD’s column descriptions often state the hidden fact, so an agent can look a fact up for 1 where asking costs 2. Pass rates on this set therefore reflect SQL skill under hidden hints more than clarification (Appendix C).
+
+\subsection{Harness corrections}
+\label{sec:harness}
+We changed the released runner wherever it scored something other than the agent’s own decisions, and every system runs on the changed harness. The changes that most affected results were that misrouted \texttt{submit()} and \texttt{ask()} calls were charged in full but never graded, SQL error observations printed a Boolean flag in place of SQLite’s message, the argument reader stripped quotes in a way that broke valid SQL, and references that depend on the current date let any empty answer pass. Other fixes open every database read-only, stop queries after 60 seconds and score context overflows and provider refusals as failures. Appendix A lists all changes with the observation behind each.
+
+\subsection{Systems}
+\label{sec:systems}
+All systems use Qwen3.5-9B in BF16 with thinking off, served by llama.cpp with six parallel 32,768-token slots. We restricted the project to open-weight models that run on one GPU. The 9B was chosen over Qwen3.5-4B and Qwen2.5-Coder-7B in a 20-task pilot, and because it passed only 2 of 20, below the 15\% threshold we set in advance, BIRD-Dev-Interactive became the primary benchmark for the training comparisons. The simulated user is OpenAI’s gpt-6-luna (Luna) in the benchmark’s two-stage mode at reasoning effort none and temperature 0. In a blind labeling check against gpt-4o-2024-11-20, Luna matched 25 of 27 labels and GPT-4o matched 12 when terms with equivalent SQL counted as a match (Appendix D).
+\begin{itemize}
+\item S0 gives one prompt with the question, schema and public knowledge and takes one SQL query. S0-oracle adds every hidden fact to the prompt, and S0-sample votes over 18 replies at temperature 0.7, matching S2’s agent calls.
+\item S2 is the prompted ReAct agent with all nine actions and a compact prompt layout (Appendix B).
+\item S3 fine-tunes the base model used by S2 on teacher turns. S3.1 starts from the same base model and adds corrective examples to S3’s training data (Section~\ref{sec:sft-setup}).
+\item S4 is S3 after 48 GRPO steps (Section~\ref{sec:grpo-setup}).
+\item KTO$^{\prime}$ trains S3 on weighted questions. KTO-C0 and KTO-C1 train S3 on questions and submissions with counterfactual labels (Section~\ref{sec:kto-setup}).
+\end{itemize}
+
+\section{Experimental Setup}
+\label{sec:setup}
+\subsection{Supervised fine-tuning}
+\label{sec:sft-setup}
+S2 often submitted SQL with escaped quotes or guessed after a failed definition lookup on BIRD, so we used demonstrations to show the correct submission format and how to respond when a definition was missing. As in HarnessSQL \citep{yang2026b}, we collected them in the evaluation harness so that the teacher used the same actions, costs and prompt layout as the student. On 50 BIRD training tasks the local Qwen3.8-27B passed 33 and Luna 25, with Luna stopping on repeated format errors in 17, so we chose the 27B as the teacher. From its run on 3,000 training tasks (2,373 passed) we kept passing runs that quote SQL plainly, and a Luna judge marked actions before the first submission that targeted the hidden fact. S3 trains on 576 turns from 103 tasks, 77 of which ask about a hidden fact. S3.1 adds 238 examples that ask right after a definition lookup returned nothing, 196 matched controls and 26 output-column examples. Adapters are rank 32 with alpha 64, trained for two epochs at learning rate $10^{-4}$, merged and served exactly like S2 (Appendix F).
+
+\subsection{Reinforcement learning}
+\label{sec:grpo-setup}
+We used GRPO to test whether the agent could learn from episode outcomes when a question was worth its cost. GRPO compares eight episodes on the same task without a separate value model. We trained from S3 in verl on two A100 GPUs with rank-32 LoRA, learning rate $10^{-5}$, a KL coefficient of 0.001 and Luna as the user, with a training loop that reproduces the runner’s parsing, layout and stopping rules. We centered rewards within each group without dividing by the standard deviation, so that groups with identical pass outcomes would not receive large advantages for small cost differences. S4 is the checkpoint after 48 steps of four tasks each (Appendix G).
+
+\subsection{KTO}
+\label{sec:kto-setup}
+KTO \citep{ethayarajh2024} trains on individual replies labeled desirable or undesirable. All three systems start from S3 with rank-32 LoRA, $\beta = 0.1$ and batches of eight. To compare asking with submitting from the same prompt, we ran S3 greedily on 2,078 hidden-fact tasks from BIRD-Train-Interactive. At S3’s first submission, if the budget allowed a question, we forked the episode. S3 submitted in the original and was instructed to ask in the copy. Both branches ran to completion with Luna (Appendix L). KTO$^{\prime}$ trains only on questions from these S3 episodes and the 27B teacher runs in Section~\ref{sec:sft-setup}. We label a question desirable if the user answers it and the next submission passes, and undesirable if the user refuses it as out of scope. Other questions remain unlabeled. We weight each labeled question’s KTO loss. Refusals receive weight 4. A desirable question that S3 or the teacher chose to ask receives weight 2. For a desirable forced question, the weight is 4 if S3’s original submission failed. If it passed, the weight is 1 when at least 8 budget units remained before asking and 0.05 otherwise. Eight units cover one question and the two allowed submissions ($2 + 2 \times 3$). We trained for one epoch at learning rate $5 \times 10^{-6}$. KTO-C0 and KTO-C1 use the fork outcomes to label both questions and submissions. When asking rescued a failed submission, we labeled the question desirable and the original submission undesirable. When the original submission passed, we labeled the forced question undesirable. C0 trained for two epochs on 410 rows, with 26 held out for validation. For C1 we sampled four more questions at each of 517 states where S3’s submission failed, raising the number of rescued states from 89 to 206. C1 trained for one epoch on 1,555 rows. Both used a learning rate of $10^{-5}$ on one A100. The three runs also differ in learning rate, epochs and training episodes, so these comparisons do not isolate the labels.
+
+\subsection{Statistics}
+\label{sec:stats}
+Pass rates carry 95\% bootstrap intervals from 10,000 resamples. Two systems are compared on the tasks both scored, with the paired difference and the exact two-sided McNemar test on discordant tasks. We froze the configuration before the final runs and checked task files, databases, weights, simulator settings and server builds against it (Appendix I). Two mini-interact development runs at temperature 0 differed on 5 of 80 tasks. Luna has no seed, and llama.cpp batches six requests. The evaluation, data preparation, training and analysis code is in the companion repository, \url{https://github.com/NYU-Txt2SQL/interactive-text2sql-paper}.
+
+\section{Results}
+\label{sec:results}
+\subsection{Missing facts and the prompted agent}
+\label{sec:facts}
+Missing facts are the main limit on mini-interact (H1). With every hidden fact in the prompt, the single-shot 9B passes 28 of 80 development tasks against 2 without them, and S0-oracle passes 24 tasks that S2 fails at patience 6 and none the other way (McNemar $p < 0.001$). Sampling 18 replies and voting gained one task over S0. The prompted agent does not close this gap (H2). On development, S2 passed 4, 6 and 5 tasks at patience 0, 6 and 14. An unclarified ambiguity caused 49, 51 and 53 of its 76 to 77 failures and SQL errors caused 20 to 24. It asked about only 25 to 29\% of the 274 annotated ambiguities, and for the withheld facts it never asked about, it usually never looked them up either. The 9B mostly proceeds on a guessed meaning without registering that a fact is missing (Appendix~\ref{app:k1}).
+
+\subsection{Supervised fine-tuning}
+\label{sec:sft}
+On all 1,532 BIRD-Dev-Interactive tasks, none of which was used to build the teacher data, S3 passed 870, 936 and 956 at patience 0, 6 and 14 against 667, 746 and 762 for S2 (Table~\ref{tab:main}). The paired gain is 12.4 to 13.3 points, with 279 to 300 tasks passing only with S3 against 85 to 105 only with S2 ($p < 10^{-21}$ at every budget), and S3 also beats S0-oracle’s 781 (Figure~\ref{fig:v2}a). The gain comes from better SQL, not from asking. S2 submitted SQL with escaped quotes on 291 to 324 of the 1,532 tasks against 9 to 14 for S3, and regrading S2’s submissions under the plausible readings of their quoting recovers 37 to 41\% of S3’s net gain. On the 100-task sample, first submissions were correct 61 to 70\% of the time against 43 to 46\%. Asking barely moved: S3 asked before its first submission on 20.7 to 24.2\% of the 946 hidden-fact tasks and 15.0 to 19.8\% of the 586 controls (Figure~\ref{fig:v2}b), and it never asked on 233 to 302 of its 356 to 408 hidden-fact failures. On mini-interact development, where missing facts cause most failures, S3 passed 0, 4 and 5 tasks and did not differ detectably from S2.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig2_bird.pdf}
+\caption{S2, S3 and S4 on all 1,532 BIRD-Dev-Interactive tasks. (a) Pass rates with 95\% bootstrap intervals, single-shot baselines dotted. (b) Share of tasks with a question before the first submission, for the 946 hidden-fact tasks (solid) and 586 controls (dashed).}
+\label{fig:v2}
+\end{figure}
+
+\subsection{Changing when the agent asks}
+\label{sec:asking}
+Table~\ref{tab:asking} compares the three interventions on the BIRD sample. The interventions changed when or how often the agent asked. No pass-rate gain over S3 on BIRD survived correction for multiple comparisons.
+
+\emph{Corrective fine-tuning} taught S3.1 to ask immediately after a failed definition lookup. It asked next in 28 of 28 sample runs and 56 of 56 mini-interact development runs, against 0 of 24 and 7 of 52 for S3, and in 138 of 139 such runs on the held-out test databases. The trigger is rare on BIRD, where 8 to 10 of 100 runs per budget hit a failed lookup, and asking there did not measurably help (13 of 28 against 10 of 24 passed). Overall asking and pass rates did not change.
+
+S4 asked more often than S3 on BIRD. In 4,000 base-model episodes, runs that asked passed 5.5 points more often on hidden-fact tasks, but their mean reward was higher by only 0.027. The difference on controls was 0.012. A question costs 2 units out of a typical budget of about 13. Training passes rose from 284 to 314 of 384 between the first and last epoch. Passes on the held-out measurement tasks did not show a corresponding gain (Appendix G). On all 1,532 BIRD development tasks, S4 passed 837, 934 and 945 at the three budgets. Its pass rates did not differ detectably from S3’s ($p = 0.062$, 0.95 and 0.55). It asked on 1.6 to 1.8 times as many hidden-fact tasks and 1.8 to 2.0 times as many controls (Figure~\ref{fig:v2}b). On test, it repeated questions more often, and at each budget 104 to 122 episodes had a reply cut off at 4,096 tokens.
+
+For the matched-cost comparison on the BIRD sample, we combined the measured patience settings for S2 and S3 to match S4’s mean spend at patience 6. S4’s pass rate was 19.0 percentage points higher than S2’s (95\% interval 8.7 to 28.2, permutation $p = 0.0009$) and 2.8 points lower than S3’s (95\% interval $-10.3$ to 7.0, $p = 0.58$). At matched cost on mini-interact development, S4 showed no detectable difference from either system. The analysis is in \texttt{analysis/matched\_cost} in the companion repository.
+
+KTO$^{\prime}$ asked before its first submission on 77 to 83\% of hidden-fact tasks and 60 to 80\% of controls in the BIRD sample. On full BIRD development, it asked on about 87\% of hidden-fact tasks and 77 to 82\% of controls, compared with 21 to 24\% and 15 to 20\% for S3. The full-development runs used vLLM on the university cluster. KTO$^{\prime}$ passed 866, 944 and 982 of 1,531, 1,529 and 1,527 scored tasks at the three budgets. The paired differences from S3 were inconclusive ($p = 0.86$, 0.67 and 0.13).
+
+KTO-C0 and KTO-C1 asked on 14 to 22 of the 30 controls in the BIRD sample. S3 asked on 2 to 7. KTO-C0 passed more sample tasks than S3 at all three budgets. At patience 0, 12 tasks passed only with C0 and three only with S3 (uncorrected $p = 0.035$). KTO-C1 showed no detectable difference from S3 ($p \geq 0.36$) or C0 ($p \geq 0.45$). C1 scored desirable questions above undesirable ones on held-out training states, with reward margins of 0.23 to 0.56. C0’s margins were negative. Despite its positive margins, C1 still asked on most controls in evaluation. On the 80 mini-interact development tasks, KTO-C0 passed 9, 8 and 8 at patience 0, 6 and 14, and KTO-C1 passed 4, 3 and 7. At patience 0, S3 passed none, compared with 9 for KTO-C0 (uncorrected $p = 0.004$). The paired tests detected no difference between KTO-C1 and either S3 or S4 at any budget ($p \geq 0.125$).
+
+\chg{On full BIRD development, KTO-C1’s largest gain over S3 was 34 of 1,532 tasks at patience 6, or 2.2 percentage points. KTO-C1 alone passed 155 tasks and S3 alone passed 121 ($p = 0.047$ before correction). None of the nine paired comparisons with S3, S4 and KTO$^{\prime}$ survived Holm adjustment (smallest adjusted $p = 0.36$). Across budgets, KTO-C1 asked before its first submission on 770 to 782 of 946 hidden-fact tasks and 420 to 433 of 586 controls. S3 asked on 196 to 229 and 88 to 116, respectively.}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+& \multicolumn{3}{c}{\textbf{BIRD sample, passed of 100}} & \textbf{Asked first,} & \textbf{Asked first,} \\
+\cmidrule(lr){2-4}
+\textbf{System} & \textbf{$p$ = 0} & \textbf{$p$ = 6} & \textbf{$p$ = 14} & \textbf{hidden fact (of 70)} & \textbf{control (of 30)} \\
+\midrule
+S2 & 52 & 52 & 59 & 5–8 & 3–4 \\
+S3 & 63 & 74 & 73 & 7–11 & 2–7 \\
+S3.1 & 66 & 72 & 72 & 8–14 & 5–8 \\
+S4 & 64 & 71 & 76 & 23–27 & 6–12 \\
+KTO$^{\prime}$ & 66 & 73 & 77 & 54–58 & 18–24 \\
+KTO-C0 & 72 & 75 & 78 & 46–49 & 14–19 \\
+KTO-C1 & 68 & 73 & 76 & 49–51 & 21–22 \\
+\bottomrule
+\end{tabular}
+\caption{Pass counts and asking on the 100-task BIRD-Dev-Interactive sample at patience 0, 6 and 14. Asking counts tasks with an \texttt{ask()} before the first submission, as a range over the three budgets.}
+\label{tab:asking}
+\end{table}
+
+\subsection{Held-out evaluation}
+\label{sec:test}
+Table~\ref{tab:main} reports the final comparisons on the 220 mini-interact test tasks and all 1,532 BIRD development tasks. We selected the test systems on development data before opening the test split. Each configuration on that split scored all 220 tasks without refusals. On test, providing the hidden facts raised the single-shot result from 9 to 66 passes, while the interactive systems passed 17 to 26 (7.7 to 11.8\%). At matched budgets no paired comparison among S2, S3, S3.1 and S4 is significant before or after Holm adjustment (Figure~\ref{fig:v3} in Appendix K), and S2’s advantage over S0 (21 and 20 against 9 at patience 0 and 14, $p = 0.012$ and 0.043) does not survive adjustment either. On BIRD, S3 and S4 exceed both single-shot baselines by 4 to 15 points at every budget.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+& \multicolumn{3}{c}{\textbf{mini-interact test (220)}} & \multicolumn{3}{c}{\textbf{BIRD-Dev-Interactive (1,532)}} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+\textbf{System} & \textbf{$p$ = 0} & \textbf{$p$ = 6} & \textbf{$p$ = 14} & \textbf{$p$ = 0} & \textbf{$p$ = 6} & \textbf{$p$ = 14} \\
+\midrule
+S0 & \multicolumn{3}{c}{9 (4.1\%)} & \multicolumn{3}{c}{722 (47.1\%)} \\
+S0-sample, three runs & \multicolumn{3}{c}{10 to 11} & \multicolumn{3}{c}{not run} \\
+S0-oracle & \multicolumn{3}{c}{66 (30.0\%)} & \multicolumn{3}{c}{781 (51.0\%)} \\
+S2 & 21 & 18 & 20 & 667 (43.5\%) & 746 (48.7\%) & 762 (49.7\%) \\
+S3 & 19 & 21 & 24 & 870 (56.8\%) & 936 (61.1\%) & 956 (62.4\%) \\
+S3.1 & 21 & 20 & 19 & \multicolumn{3}{c}{not run} \\
+S4 & 17 & 24 & 26 & 837 (54.6\%) & 934 (61.0\%) & 945 (61.7\%) \\
+KTO$^{\prime}$ & \multicolumn{3}{c}{not run} & 866 (56.6\%) & 944 (61.7\%) & 982 (64.3\%) \\
+\chg{KTO-C1} & \multicolumn{3}{c}{\chg{not run}} & \chg{874 (57.0\%)} & \chg{970 (63.3\%)} & \chg{978 (63.8\%)} \\
+\bottomrule
+\end{tabular}
+\caption{Pass counts on mini-interact test and BIRD-Dev-Interactive. Single-shot results apply across patience levels. KTO$^{\prime}$’s BIRD runs scored 1,531, 1,529 and 1,527 tasks after infrastructure failures and ran on a different server and GPU. \chg{KTO-C1 used the same local llama.cpp setup as S3 and S4 and scored all 1,532 BIRD tasks. KTO-C0’s BIRD evaluation covered the 100-task sample.}}
+\label{tab:main}
+\end{table}
+
+\section{Failure Analysis}
+\label{sec:failure}
+On the BIRD sample at patience 6, S3 failed on 19 hidden-fact tasks. It never asked on 15 of them. On 13 of the 19, it looked up a withheld definition, received no result and guessed. On mini-interact development tasks that S0-oracle passed, withholding one fact turned a pass into a failure for 36 of 91 ambiguities. Across 12 runs, the agents asked about 22 to 33\% of those 36 essential facts and 16 to 35\% of the other 55, with no detectable preference in any run (Fisher $p \geq 0.21$).
+
+On BIRD-Dev-Interactive a hidden hint is often recoverable from column descriptions or not needed at all, so hidden-fact tasks pass at the same rate as the rest (60.6\% against 61.9\% for S3 at patience 6). Under the training reward a question costs about 15\% of a typical budget and tries that asked scored only 0.012 to 0.027 higher, so GRPO saw almost no signal that depended on whether a fact was hidden. S3.1 learned to ask immediately after failed lookups, including on unseen databases. Its overall asking rate was similar to S3’s. Only 89 of 1,302 forced questions rescued a failed submission. In the KTO$^{\prime}$ training split, 746 of the 1,250 desirable questions were forced at prompts where S3’s direct submission passed. KTO$^{\prime}$ gives these questions less weight, particularly when the budget is tight. C0 and C1 label forced questions at such states undesirable. All three systems still asked frequently on controls.
+
+S4 left 41 to 45 test tasks without a submission. On the BIRD sample, the KTO systems spent slightly more of their budget than S3 without a clear pass-rate gain.
+
+\section{Key Findings, Lessons and Future Work}
+\label{sec:findings}
+\begin{enumerate}
+\item Providing the hidden facts raised the single-shot 9B from 2 to 28 passes on the 80 mini-interact development tasks (H1 supported).
+\item The prompted agent asks about only a quarter of the annotated ambiguities and usually guesses without looking the fact up (H2 supported in its first half).
+\item Supervised fine-tuning sharply reduced failures due to escaped quotes. Fine-tuning on 576 teacher turns gained 12.4 to 13.3 points on 1,532 BIRD tasks at lower cost, without changing how often the agent asks, and the gain did not transfer to mini-interact.
+\item Corrective fine-tuning taught a specific cue for asking. GRPO and KTO increased asking on controls as well as on tasks with hidden facts. The KTO variants trained with counterfactual labels still asked frequently on controls. We found no evidence that the interventions helped the agent target essential facts or improved the BIRD pass rate over S3 after correction for multiple comparisons (H3 not supported in this environment).
+\item Several defects in the released runner changed scores for the same agent outputs.
+\end{enumerate}
+SFT gave the largest gain in pass rate on BIRD. S3’s adapter trained in 36 steps of about 40 seconds on one GPU, while 48 GRPO steps took about ten hours on two A100s and KTO on the counterfactual data required a 2,078-task harvest and a resample. The evolution of the system, with the evidence behind each step, is in Appendix M. A follow-up could test H3 on tasks where essential facts are available only from the user, with controls that need no question. A reward could credit recovery of a task-relevant fact, following rubric-based approaches such as AskBench \citep{zhao2026}.
+
+\section*{Limitations}
+Every result uses one agent model, one simulated user and one run per configuration, and two identical runs differed on 5 of 80 tasks. Luna has no dated snapshot or fingerprint, so we cannot show that the simulator stayed the same between runs. mini-interact development has 80 tasks with pass rates of 0 to 11\%, which leaves little power, and we report many comparisons, so single uncorrected $p$ values near 0.05 are weak evidence. BIRD-Dev-Interactive measures SQL skill under hidden hints more than clarification, and 38.3\% of its tasks hide nothing. Our harness differs from the authors’ code in 37 ways, so our numbers are not directly comparable with published BIRD-Interact results. Some full-set comparisons use different GPU backends and servers. We ran S2 on BIRD at patience 0 and 14 and KTO$^{\prime}$ on full BIRD development on the university cluster. We ran S3 and S4 locally. A matched check found no net effect for S2 but cannot separate hardware from run-to-run variation. GRPO ran for 48 steps on 48 reused tasks. \chg{We evaluated KTO-C0 on the BIRD sample and mini-interact development, and KTO-C1 on the BIRD sample, full BIRD development and mini-interact development. Neither ran on the mini-interact test split.}
+
+\clearpage
+\setcounter{page}{1}
+\renewcommand{\thepage}{R\arabic{page}}
+
+
+\begin{thebibliography}{99}
+\small
+\setlength{\itemsep}{0pt}
+\bibitem[Chen et~al.(2026)]{chen2026} Shijie Chen, Yu Gan, Yeounoh Chung, Jiani Zhang, Quannan Li, Sravan Bodapati, Cody Greer, Yu Su, and Fatma Ozcan. DualSQL: Text-to-SQL with multi-agent reinforcement learning. arXiv:2609.18135, 2026.
+\bibitem[Efron(1979)]{efron1979} Bradley Efron. Bootstrap methods: Another look at the jackknife. \emph{The Annals of Statistics}, 7(1):1--26, 1979.
+\bibitem[Ethayarajh et~al.(2024)]{ethayarajh2024} Kawin Ethayarajh, Winnie Xu, Niklas Muennighoff, Dan Jurafsky, and Douwe Kiela. KTO: Model alignment as prospect theoretic optimization. In \emph{Proceedings of ICML 2024}, 2024.
+\bibitem[Hu et~al.(2022)]{hu2022} Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen. LoRA: Low-rank adaptation of large language models. In \emph{Proceedings of ICLR 2022}, 2022.
+\bibitem[Huo et~al.(2025)]{huo2025} Nan Huo and others. BIRD-INTERACT: Re-imagining text-to-SQL evaluation for large language models via lens of dynamic interactions. arXiv:2510.05318, 2025.
+\bibitem[Li et~al.(2023)]{li2023} Jinyang Li, Binyuan Hui, Ge Qu, Jiaxi Yang, Binhua Li, Bowen Li, Bailin Wang, Bowen Qin, Ruiying Geng, Nan Huo, Xuanhe Zhou, Chenhao Ma, Guoliang Li, Kevin C. C. Chang, Fei Huang, Reynold Cheng, and Yongbin Li. Can LLM already serve as a database interface? A BIg bench for large-scale database grounded text-to-SQLs. In \emph{Advances in NeurIPS 36}, 2023.
+\bibitem[McNemar(1947)]{mcnemar1947} Quinn McNemar. Note on the sampling error of the difference between correlated proportions or percentages. \emph{Psychometrika}, 12(2):153--157, 1947.
+\bibitem[Qu et~al.(2026)]{qu2026} Ge Qu, Jinyang Li, Xiaohan Xu, Xiaolong Li, Bowen Qin, Nan Huo, Ziwei Tang, Chenhao Ma, and Reynold Cheng. BIRD-RL: Scaling agentic reinforcement learning over stateful data-centric environments. arXiv:2610.29426, 2026.
+\bibitem[Shao et~al.(2024)]{shao2024} Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Xiao Bi, Haowei Zhang, Mingchuan Zhang, Y. K. Li, Y. Wu, and Daya Guo. DeepSeekMath: Pushing the limits of mathematical reasoning in open language models. arXiv:2402.03300, 2024.
+\bibitem[Sheng et~al.(2025)]{sheng2025} Guangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua Peng, Haibin Lin, and Chuan Wu. HybridFlow: A flexible and efficient RLHF framework. In \emph{Proceedings of EuroSys 2025}, 2025.
+\bibitem[Yang et~al.(2026a)]{yang2026a} Haolin Yang, Jipeng Zhang, Zhitao He, Alexander Zhou, and Yi R. (May) Fung. MARS-SQL: A multi-agent reinforcement learning framework for text-to-SQL. In \emph{Proceedings of ICML 2026}, pages 146965--146995, 2026.
+\bibitem[Yang et~al.(2026b)]{yang2026b} Haolin Yang, Jipeng Zhang, Zhiqiang Qian, Jian Xie, Shuaishuai Gong, Yike Guo, and Sirui Han. HarnessSQL: Harness-native training for SQL agents in realistic database environments. arXiv:2610.12274, 2026.
+\bibitem[Yao et~al.(2023)]{yao2023} Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and Yuan Cao. ReAct: Synergizing reasoning and acting in language models. In \emph{Proceedings of ICLR 2023}, 2023.
+\bibitem[Yu et~al.(2018)]{yu2018} Tao Yu, Rui Zhang, Kai Yang, Michihiro Yasunaga, Dongxu Wang, Zifan Li, James Ma, Irene Li, Qingning Yao, Shanelle Roman, Zilin Zhang, and Dragomir Radev. Spider: A large-scale human-labeled dataset for complex and cross-domain semantic parsing and text-to-SQL task. In \emph{Proceedings of EMNLP 2018}, 2018.
+\bibitem[Zhao et~al.(2026)]{zhao2026} Jiale Zhao, Ke Fang, and Lu Cheng. When and what to ask: AskBench and rubric-guided RLVR for LLM clarification. arXiv:2602.11199, 2026.
+\end{thebibliography}
+
+\clearpage
+\appendix
+\setcounter{page}{1}
+\renewcommand{\thepage}{A\arabic{page}}
+
+\section{Harness and Grader Changes}
+Every system runs on the same changed harness. Table~\ref{tab:v13} lists the runner changes and Table~\ref{tab:v14} the scoring changes, in the order they were made, each with the observation behind it. Of the 37 changes, 29 fix behaviors that changed or could change a score. The other eight add options: thinking off, the template simulator, context layouts, shorter instructions, memory plan lines, launcher options, the agent temperature and teacher guidance.
+
+\begin{footnotesize}
+\begin{longtable}{>{\raggedright\arraybackslash}p{\dimexpr 0.333\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.333\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.333\textwidth-2\tabcolsep\relax}}
+\toprule
+\textbf{Change} & \textbf{What the runner now does} & \textbf{Reason} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Change} & \textbf{What the runner now does} & \textbf{Reason} \\
+\midrule
+\endhead
+Two submissions per task & Refuses a third submission and ends a task after its second failed one & Unlimited resubmission gives repeated access to the answer key \\
+Submissions left after a failure & A failed submission’s observation states how many submissions remain & The agent knows its second submission is its last \\
+Failed model calls are not charged & A call with no completion is an infrastructure failure, uncharged, unscored and collected for rerun; a context overflow is a scored failure & Server or network failures are not agent actions, but outgrowing the context is \\
+Client-side stop sequences & Stop sequences are applied to gpt-6-luna’s returned text & Luna rejects the stop parameter \\
+One point per question & The prompt says each \texttt{ask(\allowbreak{})} covers exactly one point, and the worked example asks one question & The simulator classifies each question under one ambiguity, so combined questions lose parts \\
+Misrouted actions are format errors & An action sent to the wrong object is not executed, costs 0.2 and names the right object; a misrouted submit after the budget ends the task & Ungraded submits were charged 3 and accepted until turn 60 \\
+Unreadable asks and submits are format errors & An unparseable \texttt{ask(\allowbreak{})} or \texttt{submit(\allowbreak{})} costs 0.2, counts as a format error and explains how to resend & They were charged 2 or 3 without reaching the simulator or scorer \\
+Three format errors in a row end the task & Ended as \texttt{format\_\allowbreak{}errors} & At 0.2 per error a broken agent ran to turn 60 and overflowed context \\
+Validated simulator settings by default & gpt-6-luna gets effort none and temperature 0 when a run sets none, and records them & The cluster launch script passed neither setting \\
+Thinking off for local agent models & Every local request sends \texttt{enable\_\allowbreak{}thinking: false} unless overridden & Team decision; thinking crowds the context \\
+Template simulator mode & Answers \texttt{ask(\allowbreak{})} by keyword match with no model call & Training asks more questions than the API budget allows \\
+SQL errors say what failed & Failed \texttt{execute(\allowbreak{})} and \texttt{submit(\allowbreak{})} observations carry SQLite’s message & The agent was told only “SQL execution error: True” \\
+A failed knowledge lookup lists the agent’s options & A not-found note lists priced options without preferring one & Agents retried a failed lookup many times \\
+An identical repeated lookup is charged but not run again & A repeat costs its normal price and returns a note that the result is already shown & 63 to 230 repeated Environment actions per sweep level \\
+Context layouts & \texttt{--context\_\allowbreak{}mode} offers transcript, compact, trimmed and memory & The full transcript approached the context limit \\
+Generation stops at the closing action tag & Generation stops at \texttt{</\allowbreak{}action>} & The 9B wrote run-on action blocks until the reply limit \\
+A reply with no finished action is a format error & Costs 0.2 and says whether the reply reached the limit & The authors’ parser ran the last line as an action \\
+A malformed action is echoed up to 200 characters & Unknown actions are truncated in the observation & One echo put 19,000 characters into the context \\
+Shorter agent instructions & \texttt{--short\_\allowbreak{}prompt} keeps the format, costs, one-point and quoting rules and tips; off by default & The instructions are resent every turn, repeated one tip and showed a wrong budget note \\
+Plan lines and a not-found section for the memory layout & \texttt{--memory\_\allowbreak{}plan} and \texttt{--memory\_\allowbreak{}gaps}, built only from the agent’s own actions; off by default & Layout pilots on failed-lookup handling \\
+Action arguments keep their own quotes & Removes only wrapping quotes and escaped wrapper quotes & Stripping every quote broke valid SQL \\
+Training data may not hold evaluation tasks & Training preparation refuses mini-interact and BIRD-Dev tasks unless explicitly allowed & Launcher defaults would have trained on the evaluation split \\
+Cluster launcher options for the layout and other databases & \texttt{CONTEXT\_\allowbreak{}MODE} reaches the runner, and the split check blocks only the 18 test databases & Cluster runs could not choose compact, and every BIRD task file was rejected \\
+A hidden BIRD hint is hidden in every wording & Each hidden fact lists related entry ids in \texttt{deleted\_\allowbreak{}related}, which lookups also hide & Other entries restated hidden facts \\
+A simulator reply that only repeats its action is asked again & One retry, then the out-of-scope reply & Luna’s decoder echoed its action in 24 of 365 questions \\
+A local agent takes the requested temperature & \texttt{--agent\_\allowbreak{}temperature} reaches local models & GRPO rollouts sample at temperature 1.0 \\
+Provider refusals are scored failures & HTTP 400 \texttt{invalid\_\allowbreak{}prompt} ends the task as \texttt{provider\_\allowbreak{}refusal} & A refused prompt was rerun forever as infrastructure \\
+Teacher runs can add guidance to the agent prompt & \texttt{--agent\_\allowbreak{}guidance\_\allowbreak{}file} inserts a recorded text block after the system message & The SFT builder removes exactly this block; evaluation never sets it \\
+Exhausted infrastructure retries & The launcher reports the remaining task ids after both rerun rounds and continues & Persistent failures raised an error before the summary and the next patience level \\
+\bottomrule
+\caption{Runner changes relative to the BIRD-Interact authors’ mini-interact code.}\\\label{tab:v13}
+\end{longtable}
+\end{footnotesize}
+
+\begin{table}[htbp]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.246\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.377\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.377\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Change} & \textbf{What the grader now does} & \textbf{Reason} \\
+\midrule
+Accept matching empty results & Reads column counts from cursor metadata and requires successful execution and equal widths & Three gold queries returned valid empty results but failed the original evaluator \\
+\texttt{REGEXP} support & Registers Python’s \texttt{re.\allowbreak{}search(\allowbreak{})} on every connection, preserving NULL behavior & One gold query failed because SQLite lacked the function \\
+Original or real-division gold & Retries gold with integer divisors cast to real when the original gold does not match & Avoid rejecting real-division answers because gold truncates \\
+Freeze the clock at 1 April 2025 & Every connection reads now, \texttt{CURRENT\_\allowbreak{}DATE}, \texttt{CURRENT\_\allowbreak{}TIME} and \texttt{CURRENT\_\allowbreak{}TIMESTAMP} as 2025-04-01 00:00:00 & Ten of 300 references use the current date and the data ends in February 2025 \\
+Stop a query after 60 seconds & A progress handler interrupts queries after 60 s and reports a timeout & The PostgreSQL original sets a 60 s statement timeout; one query hung grading \\
+Keep at most 10,000 rows in memory & Keeps the first 10,000 rows and steps through the rest without storing them & A harvest process grew to 48.7 GiB \\
+Leave database files unchanged & Every query runs with \texttt{PRAGMA query\_\allowbreak{}only =\allowbreak{} ON}, and the journal mode is left alone & Writes persisted across tasks and WAL switching rewrote files \\
+Open databases as immutable & Every connection opens with \texttt{immutable=\allowbreak{}1} & WAL databases failed to open read-only in unwritable folders \\
+\bottomrule
+\end{tabular}
+\caption{Scoring changes relative to the authors’ SQLite grader.}\label{tab:v14}
+\end{table}
+
+\section{Harness Findings and Checks}
+\subsection{Argument quotes}
+The runner stripped every quote character from both ends of an argument, so a query ending in a quoted value, such as \texttt{WHERE stage =\allowbreak{} \textquotesingle{}Full\textquotesingle{}}, lost its closing quote. A review of the first sweep counted 80 of 826 executions and 22 of 381 submissions affected. Re-parsing found a second cause: escaped inner quotes such as \texttt{\textquotesingle{}.\allowbreak{}.\allowbreak{}.\allowbreak{} =\allowbreak{} \textbackslash{}\textquotesingle{}Full\textbackslash{}\textquotesingle{}\textquotesingle{}} reached SQLite with their backslashes (36 submissions and 10 executions). The runner now removes only the wrapping quotes (single, double or triple) and the backslashes before the wrapper’s own quote, for \texttt{execute(\allowbreak{})}, \texttt{submit(\allowbreak{})}, \texttt{ask(\allowbreak{})} and the two lookups that take names. Table~\ref{tab:v15} shows the effect. Regrading the sweep’s changed submissions moves one task, crypto\_4 at patience 6, from fail to pass. One case stays wrong: SQL with an opening wrapper quote, no closing one and a quoted value at its very end is read as wrapped.
+
+\begin{table}[htbp]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.362\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.216\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.422\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Measure} & \textbf{First sweep} & \textbf{Sweep and all 12 Nov pilots} \\
+\midrule
+Executions & 826 & 1,377 \\
+Failed before, run now & 88 & 132 \\
+Submissions & 381 & 885 \\
+Failed before, run now & 37 & 71 \\
+Ran before, fail now & 0 & 0 \\
+\bottomrule
+\end{tabular}
+\caption{Logged actions re-parsed and re-run with the quote fix.}\label{tab:v15}
+\end{table}
+
+\subsection{Context layouts}
+After 20-task pilots of four layouts (transcript, compact, trimmed and memory), the three strongest ran twice each on all 80 development tasks at patience 6 (Table~\ref{tab:v16}). A first failed knowledge lookup was followed directly by a question in 11 of 65 cases for compact, 2 of 12 for memory and 9 of 22 with the not-found section. That is 41\% against 17\% for the other two together (p = 0.04), so showing the agent what it failed to find raised how often it asked next, without raising passes. A test checks with marker strings that the not-found section and memory hold only the agent’s own actions and results. Plan lines for the memory layout were ruled out on pilots where three tasks repeated one lookup 18 to 41 times.
+
+\begin{table}[htbp]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.344\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.107\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.106\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.098\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.098\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.124\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.124\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Measure} & \textbf{Compact A} & \textbf{Compact B} & \textbf{Memory A} & \textbf{Memory B} & \textbf{Not-found A} & \textbf{Not-found B} \\
+\midrule
+Passed, of 80 & 6 & 7 & 4 & 6 & 4 & 1 \\
+Actions per task & 16.8 & 17.6 & 10.7 & 10.8 & 10.8 & 10.9 \\
+Input tokens per task & 142,606 & 149,700 & 92,960 & 92,984 & 90,743 & 90,267 \\
+Output tokens per task & 4,989 & 5,243 & 7,098 & 6,721 & 6,994 & 7,219 \\
+Largest prompt & 23,298 & 22,978 & 25,383 & 22,610 & 22,719 & 21,240 \\
+Replies cut & 6 & 5 & 39 & 27 & 34 & 43 \\
+Format errors & 7 & 8 & 41 & 29 & 41 & 48 \\
+Questions asked & 134 & 146 & 149 & 167 & 139 & 171 \\
+Repeats of a failed lookup & 1 & 0 & 28 & 1 & 1 & 2 \\
+Submissions with a failed lookup unresolved & 14 & 28 & 5 & 4 & 10 & 3 \\
+Mean cost per task & 17.03 & 17.75 & 14.03 & 14.24 & 13.58 & 14.24 \\
+Run time, minutes & 105 & 108 & 121 & 114 & 119 & 115 \\
+\bottomrule
+\end{tabular}
+\caption{Compact against memory layouts, two full development runs each at patience 6.}\label{tab:v16}
+\end{table}
+
+\section{Data Construction}
+\subsection{BIRD-Dev-Interactive from the cleaned release}
+BIRD ships no schema, column-meaning or knowledge files, so a converter writes them for each database: the schema with three sample rows per table and the meanings of the 699 of 798 columns that BIRD describes. The set is built from BIRD’s cleaned release, bird\_sql\_dev\_20251106. The BIRD team reviewed every instance and changed 182 questions, 378 evidence strings and 451 reference queries. The rebuilt set has 303 controls (19.8\%) and 2,349 hidden facts, 1,469 of which name a term the question uses. The overlap check against mini-interact passes, and two references that run near or past the 60-second limit (bird\_dev\_701 and bird\_dev\_518) were removed. The fixed 100-task sample kept its ids, 24 of which changed, and now holds 22 controls.
+
+\subsection{Knowledge bases}
+Both BIRD sets first gave every hint to the simulated user and left each database’s knowledge base empty, so the three knowledge tools always returned nothing. Training on that would teach the model never to use them. Removing the tools was ruled out, because the fairness protocol keeps the same nine tools in training and testing. Each database now gets one knowledge entry per distinct hint. The term is numbered when two hints share one, the description is the hint as BIRD wrote it, and the definition is its SQL side. A task’s named hints become hidden facts in \texttt{knowledge\_\allowbreak{}ambiguity}, with \texttt{deleted\_\allowbreak{}knowledge} pointing at their entry. Other hints stay visible. A first version matched only the same term or text, and a replay showed the hidden condition of bird\_train\_13 (\texttt{rating\_\allowbreak{}score =\allowbreak{} 5}) readable inside a visible percentage formula, so the condition rule was added. Table~\ref{tab:v17} summarizes the rebuilt sets.
+
+\begin{table}[htbp]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.294\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.394\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.312\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Measure} & \textbf{Training} & \textbf{Development} \\
+\midrule
+Tasks & 6,599 & 1,532, and the fixed 100-task sample \\
+Knowledge entries & 9,508; 3 to 478 per database, median 122 & 2,140; 52 to 328 per database, median 200 \\
+Hidden facts & 7,652, mean 1.16 per task & 1,467, mean 0.96 \\
+Other entries hidden with them & 6,595 in 2,061 tasks, at most 18 for one fact & 1,726 in 429 tasks, at most 11 \\
+Tasks with nothing hidden & 1,970 (29.9\%): 1,288 controls and 682 with no named hint & 586 (38.3\%): 303 controls and 283 \\
+Budget at patience 6, mean and maximum & 14.32 and 24 (was 15.06 and 28) & 13.92 and 22 (was 15.06 and 42) \\
+Gold check & 6,599 of 6,599 & 1,532 of 1,532 \\
+\bottomrule
+\end{tabular}
+\caption{The knowledge-base rebuild, before one-hint hiding and pruning.}\label{tab:v17}
+\end{table}
+
+On the 100-task sample, 30 tasks hide nothing, the mean budget falls from 14.80 to 14.28, and 114 facts are hidden. No knowledge entry comes closer than 0.42 in word overlap to any mini-interact question or entry. Replays with canned replies confirmed that lookups hide every wording of a hidden fact and that ask() returns it. Two properties remain. 524 training hints (in 513 tasks) and 113 development hints have the form “average rating = DIVIDE(...)” and stay visible, because the term rule reads only “X refers to Y”. And tasks with nothing hidden exceed the 20\% control target.
+
+\subsection{One hidden hint per task and pruning}
+Hiding every named hint gave 1.65 hidden facts per task among tasks that hide anything, against about one in mini-interact, so the agent could learn to ask whenever a hint’s word appears. The build now hides one named hint per task, picked by a hash of the task number. Hiding each named hint with a 50\% chance would have raised the tasks with nothing hidden from 29.9\% to 55.0\% of training and from 38.3\% to 61.5\% of development, while hiding one keeps those shares. When hiding a fact also deletes another of the task’s hints, the user holds that hint too. That makes 173 training and 23 development tasks hide two or three facts, or 163 training tasks after pruning. The 606 training tasks on works\_cycles and movie\_3 were removed, leaving 5,993 training and 1,532 development tasks. Over the training tasks, the patience hash gives 1,951, 1,988 and 2,054 tasks to patience 0, 6 and 14.
+
+\section{Simulated User Validation}
+\subsection{Luna against GPT-4o}
+Both models classified the same 50 agent questions with the unchanged v2 encoder prompt at temperature 0. Luna ran at effort none, and GPT-4o was pinned to gpt-4o-2024-11-20. The questions came from two Luna agent runs over all 80 development tasks, sampled so databases and tasks take turns: 50 of 65 distinct first-phase questions. One annotator labeled all 17 disagreements and 10 random agreed cases blind, under a rule fixed beforehand that the simulator switches only if GPT-4o matches at least 5 more labels. Luna matched 25 of 27 labels and GPT-4o 12, counting terms with the same SQL as one answer (22 and 12 with exact matching). The models agreed on 33 of 50. GPT-4o mostly chose \texttt{unlabeled} for questions a listed term covers, and its replies quoted formulas close to the reference SQL more often, which the reply prompt forbids. Luna costs about 25 times less per input token and 20 times less per output token (\$0.10 against \$2.50 and \$0.50 against \$10 per million). The check cost about \$3. Its limits are that a Luna agent wrote every question, one person labeled, and Luna at temperature 0 classified at least two questions differently between runs.
+
+\subsection{Two-part questions}
+20 of the 50 sampled questions asked two or more things. Given the same reply prompts, Luna answered every part of 12 and only part of 8, and GPT-4o also 12 and 8, so dropping parts belongs to the benchmark’s simulator. In 4 of Luna’s 8 partial replies the dropped part was itself a labeled ambiguity. One reply returned the step-1 label instead of an answer. The authors’ prompt said the agent may ask one question at a time, but its worked example asked two. The prompt now says each \texttt{ask(\allowbreak{})} covers exactly one point, and the example asks one question.
+
+\subsection{The template simulator}
+For training runs that ask far more questions than the API budget allows, a template simulator files a question under the labeled term whose content words it uses most, at least half of them. A whole-phrase or acronym mention ranks first, and the earlier mention breaks ties. It replies with that term’s held fact. Requests for the SQL are refused, and anything else gets the official out-of-scope reply. The rules were fixed before the check. On the 50 questions, the template made the same decision as Luna on 40 (80\%, kappa 0.80), while Luna and GPT-4o agreed on 34 (kappa 0.67). On the 27 blind labels, the template matched 21, Luna 25 and GPT-4o 12. On the 323 distinct first-phase questions from the first S2 sweep, template and Luna agreed on 234 (72\%, kappa 0.72). Luna chose \texttt{unlabeled} on 34 of them, a choice that needs the reference SQL’s segments. On mini-interact the template’s replies quote the term’s SQL snippet, which the official prompt forbids, so reported runs keep Luna. Training also used Luna, because a call costs about \$0.00023 on BIRD tasks.
+
+\subsection{Chained questions}
+Some BIRD tasks hide two facts because one hint is a formula containing another hint’s condition, so one question about the formula could in principle settle both. In a 25-task audit at patience 6, asking first about the quantity, asking first about the condition, or letting S3 choose all passed 13 of 25. Luna, whose reply prompt keeps SQL out of answers, named the condition’s column and value in only 1 of 25 replies about the quantity, so chains cannot be collapsed by asking under this simulator, and we dropped a planned training scheme that chains questions.
+
+\section{Prompted Agent Details}
+\subsection{Failure causes in the first sweep}
+\begin{table}[htbp]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.648\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.118\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.117\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.117\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Cause} & \textbf{p0} & \textbf{p6} & \textbf{p14} \\
+\midrule
+Wrong result, withheld fact never asked & 36 & 27 & 29 \\
+Wrong result, ambiguity never clarified & 10 & 13 & 12 \\
+Wrong result, every ambiguity asked & 2 & 2 & 1 \\
+SQL error & 18 & 22 & 16 \\
+SQL error from quote handling & 9 & 7 & 12 \\
+Never submitted & 3 & 3 & 3 \\
+Failed tasks & 78 & 74 & 73 \\
+\bottomrule
+\end{tabular}
+\caption{Failure causes in the first S2 sweep (last graded submission).}\label{tab:v18}
+\end{table}
+
+The simulator’s labels matched an annotated term for 92 of 94 labeled questions at patience 6. Of the withheld facts the agent never asked about, it looked up 4 to 11 without finding them. Regraded with the fixed parser, crypto\_4 at patience 6 passes (6 to 7 of 80), one earlier submission of insider\_9 at patience 14 passes, and none of the 15 passing submissions fails. In the final sweep the agent asked 109, 120 and 136 questions: 66, 73 and 77 necessary, 31, 30 and 36 redundant, 4, 11 and 15 avoidable, and 5, 3 and 3 refused. Redundant questions rose at every level, which is either the compact layout’s shorter history or run-to-run variation.
+
+\subsection{BIRD development sample runs}
+The first S2 run (cleaned first build) passed 58 of 100: 46 of 78 hidden-fact tasks and 12 of 22 controls. Mean cost was 9.9 of 14.8, 16 tasks overspent, 7 actions were malformed, and the run took 31 minutes at 7.5 agent calls per task. The agent asked in 16 tasks (0.17 per task). After the knowledge-base rebuild, S2 passed 49: 16 tasks lost and 7 gained (paired interval 0 to 18 points, p = 0.09). Hidden-fact tasks passed 31 of 70 and others 18 of 30. Mean cost was 9.8 of 14.3, and the run took 41 minutes. 49 lookups returned an entry and 10 returned the not-found note for a hidden fact. After those, the agent asked once, looked something else up six times and ran a query three times. Failed tasks with escaped quotes rose from 14 to 20. They account for 8 of the 16 lost tasks and 4 of the 7 gained. Regrading under each plain reading passes 6 of 20 and 3 of 14 failed tasks, which are lower bounds. Two lost tasks, bird\_dev\_851 and 1066, had passed after asking on the earlier build and did not ask this time. After the one-hint rebuild, S2 passed 52. Against the first knowledge-base build it gained 15 and lost 12 (p = 0.70, interval −7 to 13 points), and against the first build 10 and 16 (p = 0.33). Hidden-fact tasks passed 35 of 70 and others 17 of 30. The agent asked in 12 tasks and read a definition in 38. Mean cost was 9.39 of 13.40, and the run took 39 minutes.
+
+\subsection{Failure review}
+The team reviewed the failure counts and six example failures. The assigned cause matched the trace in five. crypto\_1 was misassigned: its one annotated term was never asked about, but the agent read the definition and used its formula. The automatic rule assigns cause by whether each term was asked, not by whether the final SQL used the right meaning. Other properties of the counts: some tasks annotate one fact twice (as critical and as withheld knowledge with the same SQL fragment), terms of tasks that never submitted count as missed, and terms supplied by a column-meaning or bulk lookup count as guessed.
+
+\section{Teacher Data and Fine-Tuning}
+\subsection{Teacher comparison}
+Luna and the local Qwen3.8-27B each ran as the S2 agent on the same 50 BIRD training tasks, drawn with seed 20261115 from the knowledge-base training build (30 databases, 34 tasks hiding a fact, 16 hiding nothing). The settings were the compact layout, patience 6, a 60-turn cap and Luna as the user at effort none and temperature 0. The 27B ran with thinking off on llama.cpp. The 27B passed 33 and Luna 25. On the same tasks, 16 passed only for the 27B and 8 only for Luna (p = 0.15). On hidden-fact tasks the 27B passed 24 of 34 and Luna 16 of 34, and both passed 9 of 16 controls. Luna ended 17 tasks on three format errors, answering in prose, and the 27B made no format errors and passed 12 of those 17. Before its first submission, the 27B asked in 8 of the 34 hidden-fact tasks and Luna in 5. Escaped quotes inside \texttt{submit(\allowbreak{})} appeared in 1 task for the 27B and 2 for Luna, all of which passed. The 27B’s 7 failures by context overflow all came at its second call, after \texttt{get\_\allowbreak{}schema(\allowbreak{})} returned 57,000 to 68,000 tokens for works\_cycles and movie\_3. Luna passed 5 of those 7 with prompts up to 50,000 tokens. Those databases hold 606 of 6,599 training tasks (9.2\%), well above the 2\% at which the context decision was to be revisited, so they were pruned. Per task, the 27B used 25.8k input and 808 output tokens over 5.8 turns and 87 seconds with four tasks in parallel. Luna used 37.6k input and 371 output tokens over 5.2 turns, and its run cost under \$0.20. A frontier teacher was estimated at \$50 to \$330 for 2,000 passing runs.
+
+\subsection{Guided teacher check}
+The SFT target is ideal trajectories: runs that pass, quote strings plainly in \texttt{submit(\allowbreak{})}, and ask about a missing fact without asking about what a lookup answers or asking on tasks that hide nothing. A teacher-only addition to the system prompt stating these habits was checked on the 50 tasks against a rule fixed beforehand: use the guided teacher if it gives more ideal runs and at most 3 fewer passes. It passed 31 against 33, asked before submitting in 6 of 34 hidden-fact tasks against 8, and gave 10 ideal runs against 14, so the teacher runs without it.
+
+\subsection{Teacher collection and filtering}
+The plain 27B collection covered 3,000 training tasks outside the 500 solve-rate tasks and the comparison sample, a third each at patience 6, 14 and 0. It finished with zero infrastructure failures. Patience 0, 6 and 14 passed 780, 806 and 787 of 1,000. The subsets are distinct tasks, so these are not paired budget comparisons. Offline filtering kept 2,238 passing plain-quoting runs. The automatic ideal rule kept 800 runs and 3,685 per-turn examples (193 hidden-fact runs and 607 controls), about 76\% controls against 28.9\% in the source. Among 1,589 plain hidden-fact runs, 171 asked before the first submission and 26 looked the hidden term up by name, with four doing both. 766 plain hidden-fact runs had questions or candidate lookups before submission, 573 of them outside the ideal tier. The plain tier produced 10,614 examples.
+
+A Luna judge pilot on 20 candidates gave 11 positive and nine negative labels. One pilot rationale credited a month-column lookup for targeting an average, which motivated the narrower evidence rule: keep a positive verdict only when its cited action matches a recorded question or a definition lookup naming the hidden term. Final selection gave 108 trajectories (77 hidden-fact, 31 controls), 609 turn examples and 5 validation tasks, fewer runs than the project plan projected. A targeting label measures the attempt to learn the fact, not its success.
+
+\subsection{The two S3 training sets}
+The interaction set has 576 turns from 103 tasks. The second set adds 200 verified first-pass submissions, for 776 turns from 303 tasks. Both use the same 27 validation turns from five held-out tasks. Six failed submissions were excluded as targets, and their later corrections were kept. The added submissions span 63 databases, and half contain string literals. They were sampled at 100 per literal stratum from 2,006 eligible tasks, rotating among database and query-shape groups with seed 20261117. Equal epochs expose the second arm to more tokens and updates, so results compare two recipes. Eight teacher replies opened the project’s thought tag but closed the tokenizer’s thinking tag; the corrected data changes only those tags in both arms, and the SFT reader now rejects such replies.
+
+\subsection{Training}
+S3 trained on a Colab G4 (96 GB) with a one-GPU trainer that reproduces verl’s SFT tokenization and reply-only masking; a CPU check reproduced the example counts exactly. The interaction recipe took 36 steps and the SQL recipe 50, at about 40 seconds per step and a 26 GB peak. Validation loss fell from 0.287 to 0.267 and from 0.291 to 0.267 (lowest 0.264 at step 30), leveling off in the second epoch while training loss fell to 0.21 and 0.18. Merging kept 1.039 and 1.038 of each adapter’s update after BF16 rounding. Converting the base weights the same way reproduced all 427 tensors of S2’s GGUF, with five FP32 tensors within 1.1 × 10\textsuperscript{−7}.
+
+On the development sample at patience 6, S3-interaction gained 29 tasks and lost 7 against S2 (paired difference 11 to 33 points), and S3-plus-sql gained 24 and lost 7. Mean cost fell from 9.39 to 8.71 and 8.77, and first submissions passed 70\% and 63\% against 46\%. S3 asked on 11 and 8 of 70 hidden-fact tasks against 9, and on 5 and 6 of 30 controls against 3. Hidden-fact tasks passed 51 and 48 of 70 against 35, and controls 23 and 21 of 30 against 17. The runs had 4 and 1 malformed actions. On mini-interact development, two smoke tasks passed first, and on alien\_2 both recipes spent the budget on 38 to 40 lookups without submitting.
+
+\subsection{The S3.1 corpus and training}
+To size an output-column set, S3’s final submissions in the failed episodes of the GRPO runs from S3 were run beside their references. Of 2,112 episodes on 60 tasks, 1,660 passed. Among 452 failed episodes on 45 tasks, 14 returned the reference’s rows with one column extra or missing, and 37 more returned the wrong columns along with other differences. Column shape was therefore involved in 51 failed episodes (11\%) on 10 of 45 failing tasks. Most failures returned wrong rows (327) or SQL errors (63). The examples come from unused training tasks whose reference ranks by an aggregate under ORDER BY with LIMIT. Only 54 such tasks exist, and 13 have a passing single-submission teacher run, which gives 13 pairs: 26 examples over 16 databases, 6 pairs from one database. Forty unused tasks the teacher never ran, 20 of each shape over 23 databases, are held out. The column examples are 2.5\% of the corpus, which keeps any change attributable to the forced-ask data. The builder found two control replies with the tokenizer’s thinking closer and fixed only that tag. The corpus has 1,036 training examples (576 from S3, 238 forced-ask, 196 control, 26 output-column) and S3’s 27 validation examples, with a maximum of 11,275 tokens, which is 66 optimizer steps over two epochs.
+
+S3.1 trained on one A100 in the university cluster with S3’s trainer in an environment matching S3’s. It used S3’s settings for 66 steps at about 70 seconds each, with a 26.6 GB peak. Validation loss was 0.305, 0.280, 0.266, 0.265, 0.267 and 0.267 at steps 10 to 60 and 0.266 at step 66, while training loss fell to 0.13 to 0.15. Merging kept 1.032 of the update, and the GGUF has S3’s 427 tensors. S3.1 ran with S3’s server and settings, with no refusals or infrastructure failures. After a failed lookup, S3 did reach a question later in 5 of its 24 sample runs and 46 of its 52 mini-interact runs, so on mini-interact S3.1 mainly asks sooner. On mini-interact the failed-lookup runs passed 3 of 56 against 2 of 52. The hidden-fact split for asking on mini-interact was 32 against 34, and on BIRD tasks hiding nothing 11 against 6 (p = 0.33).
+
+\section{Reinforcement Learning Details}
+\subsection{Solve rates}
+The base 9B ran on 500 training tasks (seed 20261116, 65 databases, 355 hiding a fact and 145 hiding nothing) with eight tries at temperature 1.0. The run took about 20 hours with no infrastructure failures. The first try alone passed 307 of 500 (61.4\%), against 52 of 100 on the BIRD sample at temperature 0. 123 tasks (24.6\%) passed all eight tries and 65 (13.0\%) none. Hidden-fact tasks passed 62.8\% of episodes and controls 61.1\%, and the agent asked in 14.3\% and 15.0\%. No episode overflowed: the largest prompt was 28,971 tokens. Escaped quotes inside \texttt{submit(\allowbreak{})} appear in 35.3\% of episodes, which passed 46.8\% against 70.7\% without them. The trial file takes 50 band tasks from 50 databases (14 controls, seed 20261117) plus two validation tasks.
+
+\subsection{Training loop matched to the runner}
+The verl training loop follows the batch runner wherever the two differed, so S3 and S4 train in the environment they are evaluated in. Each reply ends at its first finished action (generation stops at \texttt{</\allowbreak{}action>} or \texttt{Observation:}, and the closing tag stays in the trained tokens). \texttt{ask(\allowbreak{})} and \texttt{submit(\allowbreak{})} arguments go through the runner’s unquote rule. A reply that uses all 4,096 tokens without an action gets the cut-reply error, and training entries use the compact layout. The Luna user retries temporary errors and answers a refused request with the out-of-scope reply. Nine tests cover these rules, and replaying the same replies through the episode and the batch runner gives identical records.
+
+\subsection{Prompts rebuilt each turn}
+The GRPO loop first showed an episode as one growing chat, while the runner and the SFT examples send each turn as one user message holding the rebuilt compact prompt. The loop now sends each turn the rebuilt prompt and returns each turn as its own sample carrying the episode’s reward. verl 0.9.1’s v1 trainer computes the episode’s advantage from its last sample and gives it to every turn. Capacities became \texttt{max\_\allowbreak{}response\_\allowbreak{}length} 4,096 and \texttt{max\_\allowbreak{}prompt\_\allowbreak{}length} 28,672. Because an episode now returns one sample per turn, a step makes several updates. A test confirms that the runner’s prompt equals the episode’s rebuilt prompt for every turn, and the prompt tokens for 40 later-turn examples equal the SFT examples’ prompt tokens exactly.
+
+\subsection{GRPO from S3}
+A first pilot ran on a Colab G4 with 97,887 MiB. Validation played eight episodes at temperature 1.0 on 12 training tasks (four per patience, three controls), then took one step on four other tasks with two episodes each. The step took 211.5 s, the peak was 65,722 MiB, and training prompts averaged 4,368 tokens (maximum 7,196). S3 passed 82 of 96 measurement episodes: 28, 30 and 24 of 32 at patience 0, 6 and 14. Only 3 of the 12 tasks fell in the 10 to 90\% band. In the update, only bird\_train\_359 split one pass and one fail, and the other three groups differed only by cost, with advantages of ±0.71. The agent asked in 19 episodes, with 42 simulator calls and no refusals.
+
+On the university cluster, one step from S3 with eight episodes on four band tasks gave four groups with more than one reward value, including two with mixed pass outcomes (advantages −2.47 to 1.48, KL loss 0.144). A 12-step run without standard-deviation normalization took 2 h 46 min on two A100s, with 2 to 4 mixed groups per step and gradient norms between 0.07 and 0.27, and a second job resumed it to step 48 in 7 h 17 min. From step 25 on, 3 or 4 of 4 groups per step had different rewards and 1 to 3 split pass and fail. Table~\ref{tab:v19} gives the per-task measurement.
+
+\begin{table}[htbp]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.188\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.095\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.070\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.070\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.070\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.070\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.070\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.370\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Task} & \textbf{Step 0} & \textbf{6} & \textbf{12} & \textbf{24} & \textbf{36} & \textbf{48} & \textbf{Questions per episode, steps 0 and 48} \\
+\midrule
+bird\_train\_1912 & 8 & 8 & 7 & 8 & 8 & 8 & 0.00, 0.25 \\
+bird\_train\_2523 & 0 & 3 & 0 & 1 & 1 & 2 & 1.50, 1.62 \\
+bird\_train\_3053 & 8 & 8 & 8 & 8 & 8 & 8 & 0.00, 0.00 \\
+bird\_train\_3317 & 7 & 8 & 7 & 7 & 8 & 6 & 0.25, 0.00 \\
+bird\_train\_4284 & 2 & 2 & 3 & 3 & 6 & 2 & 1.00, 1.12 \\
+bird\_train\_5308 & 8 & 8 & 8 & 8 & 8 & 8 & 0.00, 0.00 \\
+bird\_train\_5610 & 7 & 8 & 8 & 8 & 8 & 7 & 0.00, 0.38 \\
+bird\_train\_5969 & 8 & 8 & 8 & 8 & 8 & 8 & 0.00, 0.00 \\
+bird\_train\_6637 & 8 & 8 & 8 & 8 & 8 & 8 & 0.00, 0.00 \\
+bird\_train\_7801 & 6 & 8 & 7 & 4 & 7 & 7 & 0.38, 0.75 \\
+bird\_train\_8217 & 4 & 3 & 5 & 6 & 2 & 6 & 0.62, 0.62 \\
+bird\_train\_937 & 8 & 8 & 8 & 8 & 8 & 8 & 0.00, 0.00 \\
+Total of 96 & 74 & 80 & 77 & 76 & 80 & 78 & 0.31, 0.40 \\
+\bottomrule
+\end{tabular}
+\caption{Measurement passes out of 8 episodes per task across GRPO checkpoints from S3.}\label{tab:v19}
+\end{table}
+
+Six tasks pass all 8 episodes before training and two more pass 7, so only about four tasks leave room to improve. The rise in questions comes mostly from tasks that already pass. Whether those questions target the hidden fact needs the rollout text, which we have not analyzed.
+
+\section{Hand Checks}
+Sijie reviewed 30 cards from the automatic ambiguity labeler (Table~\ref{tab:v20}). Each card asked whether the final SQL used the intended meaning of one term and whether the agent asked about it, looked it up or did neither. A model’s answers and reasons were shown as a starting point, and the automatic labels were hidden. The model’s labels gave 27 and 19 of 30 under the same mapping. The annotator agreed with the model on the source question for all 30 cards and on meaning for 25. On the five differences, the annotator marked SQL wrong because of a boundary value, a different metric or rounding before ranking. The Luna-judged layer was weakest on meaning: it accepted SQL the hand check rejects on three cards and rejected one the hand check accepts.
+
+\begin{table}[htbp]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.254\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.131\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.285\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.330\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Layer} & \textbf{Cards} & \textbf{Meaning agrees} & \textbf{Full label agrees} \\
+\midrule
+Execution & 10 & 9 & 7 \\
+Parsed match & 10 & 9 & 7 \\
+Luna judge & 10 & 6 & 4 \\
+All & 30 & 24 & 18 \\
+\bottomrule
+\end{tabular}
+\caption{Hand labels against automatic labels for the 30 cards.}\label{tab:v20}
+\end{table}
+
+The same annotator checked 20 of the Luna judge’s verdicts on teacher runs, 10 kept and 10 rejected, shuffled with the verdicts hidden. The hand answer to whether an action before the first submission seeks the hidden fact matched the judge on 18 of 20. One kept run asked a question that already assumed the hidden interpretation. One rejected run looked up part of a two-part hidden fact. Nine of the 10 kept runs therefore seek the hidden fact by hand review.
+
+\section{Reproducibility Record}
+\subsection{Frozen command and environment}
+Reported runs come from one command that takes every setting from the system registry, records the code version, the task file’s SHA-256, the settings and the exact command in \texttt{experiment.\allowbreak{}json} before starting, refuses uncommitted changes, keeps the test lock and starts no model server. Tasks lost to infrastructure failures are rerun up to twice and merged. The final test runs and the full BIRD development runs for S4, S0 and S0-oracle used the frozen release. We retained the earlier full BIRD development runs for S2 and S3 for comparison. The only runner change since the S3 full-BIRD runs was a cap on rows kept from a query result. The task files match recorded hashes (sample 0eda05bd, development b6d4a6b6, training 22e5b285, mini-interact development 850064bc, mini-interact test 19cc1cbb). The served base is unsloth/Qwen3.5-9B-GGUF BF16 at revision 3885219b (SHA-256 daebe40e), with llama.cpp build 972d2313. The audit checked the code version and run settings, the task and database hashes, the GGUF and adapter hashes, the server build and flags, and the simulator model reported on each call. All 20 runs in the audit passed. The audit preceded the full BIRD development runs for S0 and S0-oracle. A check with a mismatched model confirmed that the audit rejects an incorrect pairing.
+
+
+
+\section{Changes from the Original Plan}
+We retained the original hypotheses, reward, comparison rules and statistical tests. The 9B solved 2 of 20 pilot tasks, below the 15\% threshold, so the main RQ3 comparison moved to BIRD-Dev-Interactive as planned. We collected 108 qualifying teacher trajectories against a target of about 2,000 because relatively few runs asked about a hidden fact. We used Luna as the simulated user during training instead of the template simulator in the plan. Each BIRD task hides one named hint instead of every fact in its evidence. GRPO did not improve pass rates over SFT, so we examined what changed in the agent’s questioning behavior. We added S3.1 to test a specific response to failed lookups. We completed the held-out evaluation and analyzed success against cost, intent capture and the value of individual ambiguities. D0 for RQ2 was deferred. Only S0-sample used three runs per configuration. Table~\ref{tab:v21} shows which planned analyses we ran and where we report the results.
+
+\begin{footnotesize}
+\begin{longtable}{>{\raggedright\arraybackslash}p{\dimexpr 0.377\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.623\textwidth-2\tabcolsep\relax}}
+\toprule
+\textbf{Plan item} & \textbf{Status in this paper} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Plan item} & \textbf{Status in this paper} \\
+\midrule
+\endhead
+Reach goal: 36\% task success on mini-interact & The interactive systems passed 8 to 12\% of test tasks (Section~\ref{sec:test}). \\
+Primary criterion: beat S2 at matched cost & Met by S3 on BIRD-Dev-Interactive at no higher cost (Section~\ref{sec:sft}); not met on mini-interact. \\
+RQ1: S2 against S0, S0-oracle and S0-sample & Run on mini-interact development (Section~\ref{sec:facts}) and test (Section~\ref{sec:test}). \\
+RQ2: D0 against S2 & Not run. \\
+RQ3: S2, S3 and S4 & S2, S3 and S4 on BIRD-Dev-Interactive and the test split (Sections~\ref{sec:sft}, \ref{sec:asking} and~\ref{sec:test}). \\
+Base-model pilot and the 15\% rule & Qwen3.5-9B chosen at 2 of 20; main RQ3 comparison moved to BIRD-Dev-Interactive (Section~\ref{sec:systems}). \\
+Luna checked against GPT-4o on 50 questions & Done; Luna kept (Appendix D.1). \\
+Synthetic simulator checked on 50 questions & Done, 80\% agreement with Luna (Appendix D.3); training used Luna instead. \\
+Overlap check against mini-interact & Done; no shared databases or near-duplicates (Section~\ref{sec:data}). \\
+Controls about 20\% of tasks & 28.6\% of training and 38.3\% of development tasks hide nothing (Limitations). \\
+SFT on about 2,000 verified trajectories & 108 trajectories, 576 training turns (Section~\ref{sec:sft-setup}, Appendix F). \\
+GRPO trial on 50 tasks with learning-signal logs & The results include the reward analysis and S4’s change in questioning behavior (Section~\ref{sec:asking}, Appendix G). \\
+GRPO outcome and follow-up analysis & GRPO showed no detectable pass-rate improvement over SFT. Section~\ref{sec:asking} reports the change in questioning behavior. \\
+Budget sweep at patience 0, 6 and 14 & S2 on mini-interact (Appendix~\ref{app:k1}); S2 and S3 on BIRD-Dev-Interactive (Section~\ref{sec:sft}). \\
+Success-cost curves and their area & S3 and S4 improved pass rates by about 12 points over S2 on BIRD at comparable costs. The test comparisons show no detectable gain (Sections~\ref{sec:sft}, \ref{sec:asking} and~\ref{sec:test}). \\
+Question classes and over-asking on controls & Table~\ref{tab:v5} and asking on tasks that hide nothing (Section~\ref{sec:sft}); the avoidable rule changed (Section~\ref{sec:facts}). \\
+Intent capture with a 30-result hand check & Labeler and hand check done (Appendix H); capture rates for every system (Section~\ref{sec:test}). \\
+Value of information per ambiguity & On mini-interact development, agents asked about essential and other ambiguities at comparable rates (Section~\ref{sec:test}). \\
+Results by ambiguity type & Asking split by query and withheld ambiguities (Section~\ref{sec:facts}); failure causes (Appendix E.1). \\
+Action sequencing before and after training & Compared the distribution of actions by turn on the test split (Section~\ref{sec:asking}). \\
+Transfer: BIRD-Dev-Interactive against mini-interact & Done; the S3 gain does not transfer (Section~\ref{sec:sft}). \\
+Paired McNemar tests and bootstrap intervals & Used throughout (Section~\ref{sec:stats}). \\
+Three runs per sampled system at the default budget & S0-sample had three test runs. Other configurations had one run each (Limitations). \\
+S0 latency in the baseline row & With six concurrent requests on one A100, S0 took 23.9 s per task and S0-oracle took 18.9 s. S0-sample took 204 to 209 s. \\
+Secondary: S2-t, dialogue grafting, coverage-reward ablation, error taxonomy & Not run. \\
+Final test evaluation & Evaluated the selected systems on the locked split using the frozen release (Section~\ref{sec:test}). \\
+\bottomrule
+\caption{Original plan and completed analyses.}\label{tab:v21}
+\\
+\end{longtable}
+\end{footnotesize}
+
+\section{Additional Results}\label{app:more}
+\begin{table}[t]
+\centering\scriptsize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.118\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.119\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.190\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.192\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.174\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.207\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Split} & \textbf{Tasks} & \textbf{Databases} & \textbf{Ambiguities per task} & \textbf{Knowledge ambiguities} & \textbf{High-level tasks} \\
+\midrule
+Dev & 80 & 8 & 3.42 & 28.8\% & 53.8\% \\
+Test & 220 & 18 & 3.44 & 28.8\% & 53.2\% \\
+\bottomrule
+\end{tabular}
+\caption{The database-level split of mini-interact.}\label{tab:v1}
+\end{table}
+
+\subsection{Actions, budget and reward}
+The agent addresses one of two objects. The Environment answers schema and knowledge lookups and runs \texttt{execute(\allowbreak{})} queries. The User answers \texttt{ask(\allowbreak{})} and grades \texttt{submit(\allowbreak{})}. Action costs follow the released code (Table~\ref{tab:v2}). Figure~\ref{fig:v1} shows the loop. A task’s budget is
+
+\[ B = 3 + 3 + 2m + p \]
+\noindent where $m$ is the number of annotated ambiguities and $p$ the user-patience level (0, 6 or 14 in our runs). The first two terms are fixed allowances for environment interaction and submission. On mini-interact development the mean budget is 12.85, 18.85 and 26.85 at patience 0, 6 and 14. A task may submit at most twice, and a second failed submission ends it. A final submission may overspend the budget. The training reward is
+
+\[ R = \mathbf{1}[\text{pass}] - 0.25 \cdot C / B \]
+\noindent where $C$ is the cost spent.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.614\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.263\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.123\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Action} & \textbf{Object} & \textbf{Cost} \\
+\midrule
+\texttt{ask(\allowbreak{})} & User & 2 \\
+\texttt{submit(\allowbreak{})} & User & 3 \\
+\texttt{execute(\allowbreak{})} & Environment & 1 \\
+\texttt{get\_\allowbreak{}schema(\allowbreak{})} & Environment & 1 \\
+\texttt{get\_\allowbreak{}all\_\allowbreak{}column\_\allowbreak{}meanings(\allowbreak{})} & Environment & 1 \\
+\texttt{get\_\allowbreak{}all\_\allowbreak{}knowledge\_\allowbreak{}definitions(\allowbreak{})} & Environment & 1 \\
+\texttt{get\_\allowbreak{}column\_\allowbreak{}meaning(\allowbreak{})} & Environment & 0.5 \\
+\texttt{get\_\allowbreak{}all\_\allowbreak{}external\_\allowbreak{}knowledge\_\allowbreak{}names(\allowbreak{})} & Environment & 0.5 \\
+\texttt{get\_\allowbreak{}knowledge\_\allowbreak{}definition(\allowbreak{})} & Environment & 0.5 \\
+\bottomrule
+\end{tabular}
+\caption{Action costs. Format errors and misrouted actions cost 0.2 under our harness (Section~\ref{sec:harness}).}\label{tab:v2}
+\end{table}
+
+\subsection{Single-shot baselines and the prompted agent on mini-interact}\label{app:k1}
+Table~\ref{tab:v3} tests H1 on the 80 mini-interact development tasks. With every hidden fact in the prompt, the 9B passes 28 tasks against 2 without them. Paired against S2 at patience 6, S0-oracle passes 24 tasks that S2 fails and none the other way (McNemar p < 0.001). When we withheld one ambiguity at a time, the model passed 59 of 274 trials (22\%). Each task contributed one trial per annotated ambiguity. Sampling 18 replies and voting gained one task over S0. The oracle and withholding results support H1 by showing that missing facts are a major limitation on mini-interact.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.401\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.183\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.416\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{System} & \textbf{Passed} & \textbf{Failures} \\
+\midrule
+S0 & 2 of 80 & 38 SQL errors, 39 wrong results, 1 timeout \\
+S0-oracle & 28 of 80 & 30 SQL errors, 22 wrong results \\
+S0-sample, 18 replies at temperature 0.7 & 3 of 80 & 8 SQL errors, 69 wrong results \\
+S0-oracle with one ambiguity withheld & 59 of 274 runs & 113 SQL errors, 102 wrong results \\
+\bottomrule
+\end{tabular}
+\caption{Single-shot systems on the 80 mini-interact development tasks (Qwen3.5-9B, thinking off, 4,096-token replies, prompt s0-v1). The withheld-ambiguity row scores each task once per annotated ambiguity (195 critical, 79 knowledge).}\label{tab:v3}
+\end{table}
+
+\paragraph{The prompted agent across budgets.}
+Table~\ref{tab:v4} reports S2 on the 80 development tasks at three patience levels, first on the corrected runner and then after the remaining harness fixes and the switch to the compact layout. Success rises with the budget spent, but the intervals overlap at 80 tasks. Most of the rise comes between patience 0 and 6, and the extra budget at patience 14 goes mostly into exploratory queries. The rerun passed 11 of 240 task-runs against 15. That is within the spread between identical runs, so the later fixes left accuracy unchanged and cut the sweep from 8.3 to 5.6 hours. Pass outcomes flip between runs: in the first sweep, 11 distinct tasks passed somewhere and only four passed at two levels. With the final runner, S2 passed 4, 6 and 5 tasks at the three patience levels. Section~\ref{sec:sft} uses this run as the comparison with fine-tuning.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.083\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.111\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.091\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.085\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.129\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.075\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.166\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.141\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.119\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Patience} & \textbf{Passed, first sweep} & \textbf{95\% interval} & \textbf{Passed, rerun} & \textbf{Mean cost, first / rerun} & \textbf{Mean budget} & \textbf{Questions per task, first / rerun} & \textbf{Agent calls per task, rerun} & \textbf{Largest prompt, rerun} \\
+\midrule
+0 & 2 (2.5\%) & 0.7–8.7\% & 4 & 14.05 / 13.7 & 12.85 & 1.29 / 1.35 & 13.4 & 21,703 \\
+6 & 6 (7.5\%) & 3.5–15.4\% & 4 & 16.54 / 17.7 & 18.85 & 1.38 / 1.48 & 17.8 & 29,961 \\
+14 & 7 (8.8\%) & 4.3–17.0\% & 3 & 19.29 / 18.9 & 26.85 & 1.54 / 1.70 & 18.7 & 32,621 \\
+\bottomrule
+\end{tabular}
+\caption{S2 on mini-interact development at three patience levels. The first sweep used the transcript layout. The rerun used the compact layout. The 95\% intervals are those reported for the first sweep.}\label{tab:v4}
+\end{table}
+
+\paragraph{Why the prompted agent fails and what it asks.}
+We labeled every failed task by the cause of its last graded submission. A wrong result counts as clarified when the simulator labeled one of the agent’s questions with that ambiguity’s term. In the rerun, an unclarified ambiguity caused 49, 51 and 53 of the 76, 76 and 77 failures at patience 0, 6 and 14, and SQL errors caused 24, 23 and 20. In the first sweep, the failed tasks held 252 to 268 annotated ambiguities per level, and the agent clarified about one in four of them by asking. For the withheld facts it never asked about, it usually never looked them up either (50 to 56 per level), so the 9B mostly proceeds on a guessed meaning without registering that a fact is missing. No failure pattern pointed to a missing or badly shaped tool, so all nine actions stay.
+
+Every question in the first sweep was then classed from the simulator’s own label (Table~\ref{tab:v5}). When the 9B asks, about two thirds of its questions concern a real ambiguity, but it asks about only 25 to 29\% of the 274 annotated ambiguities (52 to 60 of the 195 in queries and 14 to 19 of the 79 withheld facts), and 26 to 29 tasks per level contain no question at all. H2 is supported in its first half: the agent asks too little. The share of avoidable questions (those answered although not about a designed ambiguity) is 9 to 12\%. The rerun gives the same picture, with 66, 73 and 77 necessary questions, or 24 to 28\% of the ambiguities. Our original plan defined an avoidable question as one a cheaper lookup could answer, but the implemented rule takes the simulator’s label, so the avoidable share counts answered questions outside the designed ambiguities and does not test the second half of H2. A hand review of six example failures confirmed the assigned cause in five. A stricter count that uses only terms an independent labeler marks as missed still gives 42, 48 and 49 failures from unasked ambiguity (Appendix E).
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.259\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.241\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.241\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.259\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Class} & \textbf{Patience 0} & \textbf{Patience 6} & \textbf{Patience 14} \\
+\midrule
+Necessary & 69 (64\%) & 73 (66\%) & 79 (64\%) \\
+Redundant & 22 (21\%) & 19 (17\%) & 27 (22\%) \\
+Avoidable & 10 (9\%) & 13 (12\%) & 14 (11\%) \\
+Refused & 1 (1\%) & 3 (3\%) & 2 (2\%) \\
+Unannotated & 5 (5\%) & 2 (2\%) & 1 (1\%) \\
+Questions & 107 & 110 & 123 \\
+\bottomrule
+\end{tabular}
+\caption{Questions asked by S2 in the first mini-interact sweep, by class. Shares are of all questions at that level.}\label{tab:v5}
+\end{table}
+
+\subsection{The prompted agent on the BIRD sample}\label{app:k2}
+On the 100-task development sample at patience 6, S2 passed 58 on the first build, 49 after the knowledge base was added and 52 on the final one-hint build. No pair of these runs differs detectably (McNemar p = 0.09 to 0.70). The agent asked in only 12 to 16 tasks, and most hidden-fact tasks passed without a question. The knowledge base changed how the agent gathers information without a measurable effect on success. Quoting inside submit() accounted for half of the tasks lost between the first two builds. The agent wrapped SQL in single quotes and escaped the quotes inside it in four ways, which SQLite rejects or reads as a literal with a stray quote. Failed tasks with escaped quotes rose from 14 to 20 between those builds and account for 8 of the 16 tasks lost (Appendix E).
+
+\subsection{Supervised fine-tuning in detail}\label{app:k3}
+Table~\ref{tab:v6} gives the S3 recipes against S2 on the 100-task sample at three budgets. S3 passed more tasks than S2 at every budget, and at lower mean cost: 7.35 and 7.25 against 7.96 at patience 0, and 9.60 and 9.40 against 10.00 at patience 14. First submissions were correct 61 to 70\% of the time against 43 to 46\%. No S3 run submitted escaped quotes, against 36 to 38 S2 tasks per budget. The two recipes traded places across budgets and do not differ detectably (8 against 3 discordant tasks at patience 6, p = 0.23). Asking stayed flat: the number of the 70 hidden-fact tasks with a question was 7 to 12 for every system and budget. At patience 6, 15 of S3-interaction’s 19 hidden-fact failures never asked, and 13 of the 19 looked up a definition first, which returns nothing for a withheld fact, and then guessed.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.212\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.126\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.340\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.323\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Patience} & \textbf{S2} & \textbf{S3-interaction} & \textbf{S3-plus-sql} \\
+\midrule
+0 & 52 & 63 (p = 0.035) & 64 (p = 0.029) \\
+6 & 52 & 74 (p = 0.0003) & 69 (p = 0.003) \\
+14 & 59 & 73 (p = 0.013) & 74 (p = 0.004) \\
+\bottomrule
+\end{tabular}
+\caption{Tasks passed (of 100) on the BIRD-Dev-Interactive sample. p values are exact McNemar tests against S2 at the same patience.}\label{tab:v6}
+\end{table}
+
+Table~\ref{tab:v7} and Figure~\ref{fig:v2}a give the main result. They cover all 1,532 BIRD-Dev-Interactive tasks, none of which was used to build the teacher data. The set contains the 100-task sample used to tune S2; even if every sample task were one that only S3 passed, S3 would still lead by at least 6 points on the other 1,432. S3-interaction adds 12.4 to 13.3 points at every budget, with 279 to 300 tasks passing only with S3 against 85 to 105 only with S2. Extra patience helps both systems by similar amounts, and most of its effect comes between patience 0 and 6: for S3, 140 tasks gained against 74 lost (4.3 points, p = 8 × 10\textsuperscript{−6}), while patience 14 against 6 split 107 to 87 (p = 0.17). The patience 0 and 14 comparisons cross hardware, because S2 ran on NVIDIA A100 GPUs in a university cluster and S3 on a local AMD Radeon RX 7900 XTX with ROCm. In a matched check on the sample, S2 passed 53 tasks on the A100 and 52 locally. Eight tasks passed only on the A100 and seven only locally (p = 1.0). At patience 6, both S2 and S3 ran locally, and S3’s lead was similar at 12.4 points. At patience 14, where both mean costs are recorded, S3 also spent less (10.87 against 11.10 per task), and on the sample it spent less at every budget, so S3 meets our primary criterion of higher success at no higher cost on BIRD-Dev-Interactive.
+
+S2 submitted SQL with escaped quotes on 291 to 324 of the 1,532 tasks, compared with 9 to 14 for S3. We regraded S2’s submissions under the plausible interpretations of their quoting. This recovered 72 to 78 passes on tasks that only S3 had passed, equivalent to 37 to 41\% of S3’s net gain of 190 to 203 tasks. The other S3-only passes were not recovered by reinterpreting the quotes.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.083\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.086\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.086\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.108\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.116\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.119\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.102\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.165\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.136\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Patience} & \textbf{S2 passed} & \textbf{S3 passed} & \textbf{S3 95\% interval} & \textbf{Only S3 / only S2} & \textbf{Paired difference} & \textbf{McNemar p} & \textbf{S3 first submission correct} & \textbf{S3 mean cost / budget} \\
+\midrule
+0 & 667 (43.5\%) & 870 (56.8\%) & 54.3–59.2\% & 300 / 97 & 13.3 (10.8–15.7) & 3.1 × 10\textsuperscript{−25} & 54.1\% & 7.65 / 7.27 \\
+6 & 746 (48.7\%) & 936 (61.1\%) & 58.6–63.6\% & 295 / 105 & 12.4 (9.9–14.9) & 5.4 × 10\textsuperscript{−22} & 55.3\% & 9.70 / 13.27 \\
+14 & 762 (49.7\%) & 956 (62.4\%) & 60.0–64.8\% & 279 / 85 & 12.7 (10.3–15.1) & 3.1 × 10\textsuperscript{−25} & 56.3\% & 10.87 / 21.27 \\
+\bottomrule
+\end{tabular}
+\caption{S2 against S3-interaction on all 1,532 BIRD-Dev-Interactive tasks. Differences are paired, with 95\% bootstrap intervals and exact McNemar p values. No run had a provider refusal or an infrastructure failure.}\label{tab:v7}
+\end{table}
+
+The gain does not come from asking. Of the 1,532 tasks, 946 hide a fact. At patience 0, 6 and 14, S3 asked before its first submission on 20.7\%, 23.6\% and 24.2\% of these tasks and on 15.0\%, 18.4\% and 19.8\% of the 586 controls (Figure~\ref{fig:v2}b). The rates were slightly higher than S2’s in both groups. Hidden-fact tasks pass at the same rate as the others (60.6\% against 61.9\% at patience 6). S3 never asked on 302 of its 408, 250 of its 373 and 233 of its 356 hidden-fact failures.
+
+
+On mini-interact development the S3 gain disappears. S3-interaction passed 0, 4 and 5 tasks and S3-plus-sql 1, 4 and 1 at patience 0, 6 and 14, against 4, 6 and 5 for S2 on the final runner. Neither recipe differs detectably from S2 (p = 0.125 to 1.0), and S3 is lower wherever the counts differ. Where missing facts cause most failures, fixing the SQL habit does not help, and S3 did not learn to ask.
+
+\subsection{GRPO in detail}\label{app:k4}
+Before RL, we measured the base 9B’s solve rate on 500 training tasks with eight tries each at temperature 1.0. It passed 62.3\% of 4,000 episodes, and 312 tasks (62.4\%) fell in the 10 to 90\% band that gives GRPO mixed groups. Asking barely pays under the reward. Within a task, tries that asked passed 5.5 points more often on hidden-fact tasks (169 tasks with both kinds of try), but their mean reward was higher by only 0.027, and higher at all in only 75 of 169 tasks, because a question costs 2 of a budget of about 13. The advantage on controls was about the same (5.1 points, 0.012 reward). GRPO’s signal for asking is therefore weak and does not depend on whether a fact is hidden. GRPO’s group normalization adds a second problem: in the 188 tasks where all eight tries pass or all fail, rewards span only 0.10 on average, yet dividing by the group’s standard deviation gives them advantages as large as groups that differ in passing, which rewards only lower cost.
+
+A 12-step trial from the base model on 50 band tasks showed only that training runs (rollout pass rate 56.5\%, against 58.5\% for the same tasks at patience 6 before training). From S3-interaction we then trained 48 steps on two A100s, four band tasks per step with eight episodes each, cycling over 48 tasks, with group-mean subtraction and no standard-deviation division. Pass outcomes contributed 89 to 98\% of the mean absolute advantage at each step, and 93 of 192 groups contained both passes and failures. Training passes rose from 284 to 314 of 384 from the first to the last epoch (Wilcoxon p = 0.015 for the paired change in per-task reward). We did not observe a corresponding improvement on the 12 held-out tasks (Table~\ref{tab:v8}). With eight episodes per task at temperature 1.0, the checkpoints passed 74 to 80 of 96 episodes. Two samples from S3 before training passed 74 and 82. The measurement tasks were selected using the base model’s solve rates, and S3 already passed most of them. On the training set, the number of groups with mixed pass outcomes fell from 24 in the first epoch to 18 in the last. KL divergence from S3 ranged from 0.10 to 0.19. We used step 48 as S4.
+
+At patience 0, 6 and 14, S4 passed 837, 934 and 945 of the 1,532 BIRD development tasks. S3 passed 870, 936 and 956 (paired p = 0.062, 0.95 and 0.55), and both systems outperformed S2 at all three budgets. The difference was in how often the agent asked before submitting (Figure~\ref{fig:v2}b). S4 asked on 345, 368 and 358 of the 946 tasks with a hidden fact, compared with 196, 223 and 229 for S3. On the 586 controls, the counts were 176, 209 and 212 for S4 and 88, 108 and 116 for S3. The relative increase was at least as large on controls (1.8 to 2.0 times) as on hidden-fact tasks (1.6 to 1.8 times). On the hidden-fact tasks where only S4 asked, S4 passed 90, 122 and 127, while S3 passed 100, 113 and 112 on the same tasks without asking.
+
+On the GRPO measurement episodes, the Luna judge classified 17 of 19 S4 questions in hidden-fact episodes as seeking the hidden fact, compared with 10 of 13 for S3. On the mini-interact test split, repeated questions were more frequent for S4 (55 to 131 per budget versus 26 to 56 for S3). At each budget, 104 to 122 S4 episodes had a reply cut off at the 4,096-token limit, compared with at most 17 episodes for any other system. S4 also left 41 to 45 tasks without a submission. The increase in asking did not produce the more selective questioning or higher task success that motivated H3.
+
+\begin{table}[t]
+\centering\scriptsize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.101\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.206\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.311\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.190\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.193\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Step} & \textbf{Passed of 96} & \textbf{Questions per episode} & \textbf{Cost share} & \textbf{Mean reward} \\
+\midrule
+0 & 74 & 0.31 & 0.670 & 0.603 \\
+6 & 80 & 0.26 & 0.657 & 0.669 \\
+12 & 77 & 0.33 & 0.656 & 0.638 \\
+24 & 76 & 0.41 & 0.64–0.65 & n/r \\
+36 & 80 & 0.48 & 0.64–0.65 & n/r \\
+48 & 78 & 0.40 & 0.64–0.65 & n/r \\
+\bottomrule
+\end{tabular}
+\caption{GRPO from S3-interaction: the 12-task measurement set (96 episodes) before training and after each checkpoint. n/r: not reported for that checkpoint.}\label{tab:v8}
+\end{table}
+
+\subsection{Corrective fine-tuning in detail}\label{app:k5}
+On the 100-task BIRD development sample at patience 6, S3 guessed after a failed definition lookup in 13 of its 19 failures on tasks with a hidden fact. We used the failed lookup as an observable cue and tested whether demonstrations could teach the agent to ask at that point. S3.1 adds 238 forced-ask examples to S3’s data. These replay S3 states right after a definition lookup that returned nothing and make the next action an \texttt{ask(\allowbreak{})}. It also adds 196 matched controls and 26 examples on returning the requested output columns. Table~\ref{tab:v9} pairs S3.1 with S3 on the same tasks. S3.1 showed no detectable improvement in pass rate over S3, and its overall asking did not change detectably. Pooled over the three sample budgets, 23 hidden-fact runs asked only with S3.1 and 15 only with S3 (p = 0.26). Pooling counts each task three times, so even that p value overstates the evidence. S3.1 did learn the narrow behavior its examples show. After a failed lookup it asked next in 28 of 28 sample runs and 56 of 56 mini-interact runs, against 0 of 24 and 7 of 52 for S3. But the trigger is rare on BIRD, where only 8 to 10 of 100 runs per budget hit a failed lookup, and asking at that point did not measurably help (13 of 28 against 10 of 24 passed). On the held-out test databases, S3.1 asked on the next turn in 138 of 139 runs with a failed definition lookup. The other systems asked in 2 to 9 of 29 to 42 such runs per budget. We again found no detectable gain in pass rate. The corrective data taught the response it showed and did not generalize to recognizing a missing fact without the signal that a failed lookup gives.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.157\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.083\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.127\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.144\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.083\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.140\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.156\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.109\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Set} & \textbf{Patience} & \textbf{Passed S3.1 / S3} & \textbf{Only S3.1 / only S3} & \textbf{McNemar p} & \textbf{Asked, hidden-fact} & \textbf{Asked, nothing hidden} & \textbf{Mean cost} \\
+\midrule
+BIRD dev sample & 0 & 66 / 63 & 7 / 4 & 0.55 & 11 / 7 of 70 & 6 / 2 of 30 & 7.64 / 7.35 \\
+BIRD dev sample & 6 & 72 / 74 & 6 / 8 & 0.79 & 8 / 11 of 70 & 8 / 5 of 30 & 8.99 / 8.71 \\
+BIRD dev sample & 14 & 72 / 73 & 6 / 7 & 1.0 & 14 / 7 of 70 & 5 / 7 of 30 & 9.71 / 9.60 \\
+mini-interact dev & 0 & 1 / 0 & 1 / 0 & 1.0 & 48 / 46 of 67 & 8 / 8 of 13 & 14.39 / 14.15 \\
+mini-interact dev & 6 & 3 / 4 & 2 / 3 & 1.0 & 48 / 46 of 67 & 8 / 7 of 13 & 18.21 / 18.34 \\
+mini-interact dev & 14 & 6 / 5 & 3 / 2 & 1.0 & 47 / 53 of 67 & 6 / 8 of 13 & 21.35 / 22.18 \\
+Held-out column tasks & 6 & 28 / 30 & 0 / 2 & 0.5 & 4 / 2 of 25 & 5 / 5 of 15 & 8.95 / 8.64 \\
+\bottomrule
+\end{tabular}
+\caption{S3.1 against S3, paired on the same tasks. Asking counts an \texttt{ask(\allowbreak{})} before the first submission.}\label{tab:v9}
+\end{table}
+
+\subsection{Final evaluation in detail}\label{app:k6}
+Table~\ref{tab:main} reports the final comparisons on 220 mini-interact test tasks and 1,532 BIRD development tasks. We selected the systems on development data before opening the test split. Every reported configuration scored its full task set without refusals or infrastructure failures.
+
+On mini-interact test, S2 passed 21 tasks at patience 0 and 20 at patience 14, compared with 9 for S0 (McNemar p = 0.012 and 0.043). Neither comparison survives Holm adjustment across the 24 test comparisons. S0-sample used 18 replies per task and passed 10 to 11 tasks, with no detectable difference from S0. S0-oracle passed 66 tasks (30.0\%). The largest difference between S2 and S0 was 12 tasks, compared with 57 between S0-oracle and S0. At matched budgets, no paired comparison among S2, S3, S3.1 and S4 is significant before or after adjustment (Figure~\ref{fig:v3}). On BIRD, S0 and S0-oracle passed 722 (47.1\%) and 781 (51.0\%) tasks. S2 passed fewer tasks than S0 at patience 0. Both S3 and S4 exceeded both single-shot baselines by 4 to 15 percentage points across budgets.
+
+On the 80 mini-interact development tasks, each interactive system asked about 22 to 28\% of the 274 annotated ambiguities. On tasks S0-oracle passed, withholding one fact was enough to turn a pass into a failure for 36 of the 91 ambiguities we tested. Across the 12 runs, the agents asked about 22 to 33\% of those 36 facts and 16 to 35\% of the other 55. No run showed a detectable preference for the essential facts (Fisher p $\geq$ 0.21 in every run).
+
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{fig3_test.pdf}
+\caption{Pass rates at each patience level on the 220 mini-interact test tasks. Error bars show 95\% bootstrap intervals. Dotted lines show S0 and S0-oracle.}\label{fig:v3}
+\end{figure}
+
+\subsection{Example trajectories}\label{app:k7}
+Table~\ref{tab:v11} illustrates the role of the question in two BIRD development tasks at patience 6. In the first task, S3 asks how to interpret “after the year 2013” and uses the reply to set the correct cutoff. S2 guesses the cutoff and both of its submissions fail. The second task specifies the oldest driver and withholds no fact. S4 asks the user to confirm that “oldest” means earliest date of birth and submits the same SQL as S3, spending 7 units compared with 5 for S3.
+
+\begin{table}[t]
+\centering\scriptsize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.09\textwidth}>{\raggedright\arraybackslash}p{0.52\textwidth}>{\raggedright\arraybackslash}p{0.05\textwidth}>{\raggedright\arraybackslash}p{0.24\textwidth}@{}}
+\toprule
+\textbf{System} & \textbf{Action} & \textbf{Cost} & \textbf{Reply} \\
+\midrule
+\multicolumn{4}{@{}p{0.94\textwidth}@{}}{\textit{“How many users with more than 10 views created their account after the year 2013?” The task hides the meaning of “after the year 2013”. Budget 14.}} \\
+S3 & \texttt{get\_schema()}; \texttt{get\_column\_meaning(users, CreationDate)} & 1.5 & schema; “the creation date of the user account” \\
+ & \texttt{ask(“...on or after January 1, 2013, or on or after January 1, 2014?”)} & 2 & “Accounts created on or after January 1, 2014.” \\
+ & \texttt{execute(SELECT COUNT(*) FROM users WHERE Views > 10 AND CreationDate >= ’2014-01-01’)} & 1 & 236 \\
+ & \texttt{submit(}same query\texttt{)} & 3 & passed; cost 7.5 \\
+S2 & \texttt{get\_schema()}; knowledge names; \texttt{get\_knowledge\_definition(more than 10 views)} & 2 & schema; names; “Views > 10” \\
+ & \texttt{submit(... strftime(’\%Y’, CreationDate) > 2013)} & 3 & failed \\
+ & \texttt{submit(... CreationDate > ”2013-01-01”)} & 3 & failed; cost 8 \\
+\midrule
+\multicolumn{4}{@{}l}{\textit{“Which country is the oldest driver from?” This control hides no facts. Budget 12.}} \\
+S4 & \texttt{get\_schema()}; \texttt{execute(SELECT MIN(dob), MAX(dob) FROM drivers)} & 2 & schema; 1896-12-28, 1998-10-29 \\
+ & \texttt{ask(“Do you mean the driver with the earliest birth date (oldest age), or ... the most recent?”)} & 2 & “the earliest birth date, the oldest driver” \\
+ & \texttt{submit(SELECT nationality FROM drivers WHERE dob = (SELECT MIN(dob) FROM drivers))} & 3 & passed; cost 7 \\
+S3 & \texttt{get\_schema()}; \texttt{execute(}the same query\texttt{)} & 2 & schema; French \\
+ & \texttt{submit(}the same query\texttt{)} & 3 & passed; cost 5 \\
+\bottomrule
+\end{tabular}
+\caption{Abbreviated trajectories for a hidden-fact task and a control at patience 6. Action costs are defined in Table~\ref{tab:v2}.}\label{tab:v11}
+\end{table}
+
+
+
+\section{KTO Data and Training}
+\label{app:kto}
+\subsection{Forked episodes}
+For the forked runs in Section~\ref{sec:kto-setup}, we excluded tasks used for earlier SFT or GRPO training and assigned patience 0, 6 or 14 by hashing the task ID. We omitted the one-turn instruction from the saved prompt, so the training input contained only the information S3 had obtained by that turn. We dropped 43 forks whose forced reply mentioned the instruction and excluded seven tasks flagged for overlap with earlier training data. S3 passed 1,540 of all 2,078 tasks. On the 1,948 tasks with a fork, S3 passed 1,506 and the question branch passed 1,539. Of 1,948 forced turns, 1,302 were questions and 646 were not. The single-trajectory rule would label 900 of the 1,302 questions desirable. Only 89 forced questions rescued a failed submission, so at least 811 questions would earn a desirable label without a rescue.
+
+\subsection{Resampled questions}
+At each of the 554 states where S3’s own first submission failed, we rebuilt the episode by replaying S3’s recorded turns with Luna’s recorded answers and checked that each rebuilt prompt matched the recorded prompt. We then sampled four questions at temperature 0.7 and let S3 finish each fork greedily, scoring a fork whose context overflowed as failed. We stopped after 517 states to leave time for training and evaluation. A sampled question rescued the task at 206 of these states.
+
+\subsection{Rows and training}
+The KTO$^{\prime}$ training set contains 1,398 questions from 1,290 tasks (1,250 desirable and 148 undesirable). Validation uses 67 questions from 65 other tasks (62 desirable and five undesirable). We matched each forced question to S3’s direct submission by task ID, patience, turn number and a SHA-256 hash of the prompt. For a batch of $n$ questions, the loss is $n^{-1}\sum_{i=1}^{n} w_i \ell_i$, where $w_i$ is the question’s weight and $\ell_i$ its KTO loss. For example, the 260 desirable training questions forced at states where S3 passed with fewer than eight units left have a total weight of 13. One epoch took 175 optimizer steps.
+
+Table~\ref{tab:ktorows} gives the rows for KTO-C0 and KTO-C1. Rows are split into training and validation by task. KTO-C0 uses the forked episodes alone (410 training and 26 validation rows), and KTO-C1 adds the resampled questions. We trained both from S3 on one A100 with rank-32 LoRA, alpha 64, $\beta = 0.1$, learning rate $10^{-5}$ and eight rows per step. KTO-C0 trained for two epochs (104 steps) and KTO-C1 for one (195 steps). Table~\ref{tab:ktoval} shows the validation margins. On held-out tasks, KTO-C0 scored undesirable questions above desirable ones at every validation, and the gap widened in its second epoch, while KTO-C1’s margin for questions stayed positive. On the cluster with a vLLM server, KTO$^{\prime}$ passed 80 of the 100 sample tasks at patience 6 against 72 for a rerun of S3 on the same setup (10 against 2 discordant tasks, $p = 0.039$). On our llama.cpp server it passed 73, against 74 for S3, so we report the local runs in Table~\ref{tab:asking} and the full-development runs in Table~\ref{tab:main}.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}llrr@{}}
+\toprule
+\textbf{Row} & \textbf{Label} & \textbf{KTO-C0} & \textbf{KTO-C1} \\
+\midrule
+Question that rescued a failed submission & desirable & 89 & 472 \\
+Passing submission after that answer & desirable & 89 & 472 \\
+S3’s own submission where a question rescued the task & undesirable & 89 & 206 \\
+S3’s own submission at a matched state it passed & desirable & 89 & 206 \\
+Question at a state S3 passed without asking & undesirable & 46 & 106 \\
+Question the user called out of scope & undesirable & 32 & 171 \\
+Question at a passed state followed by a failure & undesirable & 2 & 6 \\
+\midrule
+Training and validation rows & & 410 + 26 & 1,555 + 84 \\
+\bottomrule
+\end{tabular}
+\caption{Counterfactual KTO rows. Questions at the same state with identical text are counted once.}
+\label{tab:ktorows}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}rrrcrrr@{}}
+\toprule
+\multicolumn{3}{c}{\textbf{KTO-C0}} & & \multicolumn{3}{c}{\textbf{KTO-C1}} \\
+\cmidrule(lr){1-3}\cmidrule(lr){5-7}
+\textbf{Step} & \textbf{All rows} & \textbf{Questions} & & \textbf{Step} & \textbf{All rows} & \textbf{Questions} \\
+\midrule
+20 & 0.18 & $-$0.11 & & 25 & 0.04 & 0.23 \\
+40 & 0.03 & $-$0.16 & & 50 & 0.03 & 0.27 \\
+60 & $-$0.34 & $-$0.59 & & 75 & 0.11 & 0.33 \\
+80 & $-$0.17 & $-$0.91 & & 100 & 0.25 & 0.56 \\
+100 & 0.19 & $-$0.84 & & 125 & 0.19 & 0.56 \\
+104 & 0.24 & $-$0.71 & & 150 & 0.11 & 0.30 \\
+ & & & & 175 & 0.35 & 0.38 \\
+ & & & & 195 & 0.33 & 0.44 \\
+\bottomrule
+\end{tabular}
+\caption{Validation reward margin (desirable minus undesirable) on held-out tasks during KTO training, over all rows and over questions only.}
+\label{tab:ktoval}
+\end{table}
+
+\section{System Evolution and Cost}\label{app:evolution}
+Table~\ref{tab:v12} summarizes the motivation and measured outcome of each step.
+
+\begin{table}[t]
+\centering\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{\dimexpr 0.149\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.298\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.268\textwidth-2\tabcolsep\relax}>{\raggedright\arraybackslash}p{\dimexpr 0.286\textwidth-2\tabcolsep\relax}@{}}
+\toprule
+\textbf{Step} & \textbf{What we saw} & \textbf{What we changed} & \textbf{What happened} \\
+\midrule
+S0 to S0-oracle & The single-shot 9B passes 2 of 80 mini-interact tasks. & Put every hidden fact in the prompt. & 26 to 28 of 80 pass: missing facts, not SQL skill, limit the model (H1). \\
+S2 & Facts matter, and an agent can ask for them or look them up. & ReAct agent with nine priced actions and a budget. & 4 to 7 of 80 pass; it asks about one in four annotated ambiguities (H2). \\
+Harness and layout & Charged but ungraded submits, hidden SQL errors, quote stripping, prompts near the context limit. & 29 harness and grader fixes; the compact prompt layout. & Accuracy within run-to-run spread, sweep time 8.3 to 5.6 hours, scores comparable across systems. \\
+S3 (SFT) & S2 asks too little, and escaped quotes break many of its BIRD submissions. & LoRA SFT on 576 teacher turns, including 77 trajectories that ask. & +12.4 to 13.3 points on 1,532 BIRD tasks; asking flat; no gain on mini-interact. \\
+S4 (GRPO initialized from S3) & Could a reward that charges for actions improve when the agent asks? & 48 GRPO steps with Luna as the user and mean-centered advantages. & Asked more often on BIRD, including on controls. Pass rates did not differ detectably from S3 on BIRD or test. \\
+S3.1 & After a failed lookup, S3 usually guesses. & Add 238 forced-ask, 196 control and 26 output-column examples. & Asked immediately after nearly every failed lookup on development and test. Pass rates did not improve. \\
+KTO$^{\prime}$, KTO-C0, KTO-C1 & GRPO’s signal for asking was weak, and S3 asked on about a fifth of hidden-fact tasks. & Train S3 on weighted questions (KTO$^{\prime}$) or on questions and submissions with counterfactual labels (C0, C1). & Asked before most submissions, controls included. Pass rates on BIRD did not differ from S3 after correction. \\
+Held-out evaluation & Systems selected on development data. & Evaluate the frozen systems on mini-interact test. & No trained system had a detectable pass-rate advantage over S2 on test. \\
+\bottomrule
+\end{tabular}
+\caption{How the system evolved: the evidence behind each step, the change made and what the measurements showed.}\label{tab:v12}
+\end{table}
+
+\textbf{Cost and latency. }The cheapest change helped most. S3’s adapter trained in 36 steps of about 40 seconds on one GPU, and the 27B teacher took about 87 seconds per task with four tasks in parallel. The 48 GRPO steps took about ten hours on two A100s and increased the frequency of questions on BIRD without a detectable change in pass rate. On one consumer GPU with six parallel slots, S3 took about eight hours per patience level on the 1,532 BIRD tasks. S4 took 9.0, 13.7 and 19.4 hours at patience 0, 6 and 14. A simulator call cost about \$0.00023, so the simulated user added little to any run’s cost.
+\section{Data Handling}
+BIRD-Interact's license does not allow redistribution of its ground truth, so this report and the companion repository leave out its reference SQL, test cases and answers.
+
+\section{Team Contributions}
+Adam labeled the simulator check, served the 9B for most development runs, and decided the knowledge-base design and the rebuild from BIRD’s cleaned release. Shanu ran the first single-shot baselines, found the quote-stripping bug, raised the blocks to running BIRD task files and proposed hiding one hint per task. Sijie ran the initial model pilot on the university GPU cluster, requested the training-loop, LoRA and knowledge-base changes, and reviewed the items in both hand checks. The team made the model, simulator, thinking, layout and teacher decisions together. Sijie trained KTO$^{\prime}$ and ran its full-development evaluation on the university cluster. Adam built the forked-episode data and trained and evaluated KTO-C0 and KTO-C1. Adam built the repository, the corrected harness and cost ledger, the experiment runner and the statistics, split mini-interact by database, and ran the prompted agent's budget sweeps, the single-shot variants and the withheld-ambiguity runs. Adam also built the question classifier and the intent-capture check, froze the environment and audited the final runs, collected the teacher trajectories, trained S3 and S4, ran the development and test evaluations, and built the main tables. Shanu built the synthetic task generator and simulator, BIRD-Dev-Interactive and its overlap check, computed the value of information per ambiguity, froze the candidate environment, and analyzed the GRPO learning signal, the S3 recipes and S4's actions on the test split. Shanu also wrote the first drafts of this report. Sijie built the baseline mini-interact agent, the cluster training environment and the verl agent loop and reward, ran the three-model pilot, and compared S4 with S2 on success and cost.
+
+\end{document}
